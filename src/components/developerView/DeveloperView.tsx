@@ -654,9 +654,15 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                     placeholder="misal: SMA Negeri 2 Yogyakarta"
                     value={newSchoolName}
                     onChange={(e) => {
-                      setNewSchoolName(e.target.value);
-                      if (!newSchoolSlug) {
-                        setNewSchoolSlug(sanitizeSlug(e.target.value));
+                      const val = e.target.value;
+                      setNewSchoolName(val);
+                      const cleanSlug = sanitizeSlug(val);
+                      setNewSchoolSlug(cleanSlug);
+                      if (!newSchoolCode || newSchoolCode.length < 3) {
+                        const words = val.replace(/[^a-zA-Z0-9\s]/g, '').split(/\s+/);
+                        let autoCode = words.length > 1 ? words.map(w => w[0]).join('').toUpperCase() : val.slice(0, 5).toUpperCase();
+                        if (autoCode.length < 3) autoCode = (val.slice(0, 4) + 'S').toUpperCase();
+                        setNewSchoolCode(autoCode);
                       }
                     }}
                     className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
