@@ -351,13 +351,22 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                   className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-52"
                 />
               </div>
-              <button
-                onClick={() => setShowAddUserModal(true)}
-                className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Tambah Akun</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowImportModal(true)}
+                  className="px-3.5 py-2 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <Upload className="w-3.5 h-3.5 text-teal-400" />
+                  <span>Upload File Guru / Siswa (PDF/Doc/Excel)</span>
+                </button>
+                <button
+                  onClick={() => setShowAddUserModal(true)}
+                  className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Tambah Akun</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -670,10 +679,96 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 </div>
               )}
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setShowAddUserModal(false)} className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg">Batal</button>
-                <button type="submit" className="px-4 py-1.5 bg-teal-600 text-white rounded-lg font-bold">Daftarkan Akun</button>
+                <button type="button" onClick={() => setShowAddUserModal(false)} className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer">Batal</button>
+                <button type="submit" className="px-4 py-1.5 bg-teal-600 text-white rounded-lg font-bold cursor-pointer">Daftarkan Akun</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Upload & Import File Guru / Siswa (PDF, Doc, Excel) */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                Upload Data Roster (PDF / Doc / Excel / CSV)
+              </h3>
+              <button onClick={() => setShowImportModal(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold mb-1">Target Peran Pengguna</label>
+                <select
+                  id="import-role-select"
+                  defaultValue="student"
+                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2 font-medium"
+                >
+                  <option value="student">Siswa (Otomatis ekstrak Nama, NISN, Kelas, Email)</option>
+                  <option value="teacher">Guru (Otomatis ekstrak Nama, NIP, Email)</option>
+                </select>
+              </div>
+
+              <div
+                onClick={() => {
+                  const fileInput = document.createElement('input');
+                  fileInput.type = 'file';
+                  fileInput.accept = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt';
+                  fileInput.onchange = async (evt: any) => {
+                    const file = evt.target.files?.[0];
+                    if (!file) return;
+                    const roleSelect = (document.getElementById('import-role-select') as HTMLSelectElement)?.value || 'student';
+                    
+                    const reader = new FileReader();
+                    reader.onload = async () => {
+                      const base64 = String(reader.result || '');
+                      setNotification(`Memproses dan membaca file ${file.name} dengan AI...`);
+                      try {
+                        const res = await fetch('/api/gemini/parse-users-file', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            fileBase64: base64,
+                            fileName: file.name,
+                            mimeType: file.type || 'application/pdf',
+                            role: roleSelect
+                          })
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.success) {
+                          throw new Error(data.error || 'Gagal membaca file roster.');
+                        }
+                        const importedUsers: User[] = data.users || [];
+                        importedUsers.forEach((u) => {
+                          onAddUser({
+                            ...u,
+                            school: currentUser.school,
+                            schoolId: currentUser.schoolId
+                          });
+                        });
+                        setShowImportModal(false);
+                        setNotification(`Berhasil mengimpor ${importedUsers.length} akun ${roleSelect === 'teacher' ? 'Guru' : 'Siswa'} dari file ${file.name}!`);
+                      } catch (err: any) {
+                        setNotification(`Gagal import file: ${err.message}`);
+                      }
+                    };
+                    reader.readAsDataURL(file);
+                  };
+                  fileInput.click();
+                }}
+                className="border-2 border-dashed border-teal-300 dark:border-teal-800 hover:border-teal-500 bg-teal-50/40 dark:bg-teal-950/20 rounded-2xl p-6 text-center cursor-pointer transition-colors space-y-2"
+              >
+                <div className="w-10 h-10 rounded-2xl bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300 flex items-center justify-center mx-auto">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <p className="font-bold text-slate-800 dark:text-slate-100">Klik untuk Pilih File (PDF, Word, Excel, CSV)</p>
+                <p className="text-[11px] text-slate-400">AI akan otomatis membaca nama, NIP/NISN, kelas, dan email.</p>
+              </div>
+            </div>
           </div>
         </div>
       )}

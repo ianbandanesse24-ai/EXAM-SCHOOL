@@ -381,6 +381,112 @@ Ketentuan wajib SVG:
     }
   });
 
+  // API endpoint for parsing teacher and student roster files (PDF, Word doc, Excel, CSV, text) using Gemini multimodal
+  app.post("/api/gemini/parse-users-file", async (req, res) => {
+    try {
+      const { fileBase64, fileName, mimeType, role } = req.body || {};
+
+      if (!fileBase64 || typeof fileBase64 !== "string") {
+        return res.status(400).json({
+          success: false,
+          error: "File data guru/siswa wajib diunggah.",
+        });
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(400).json({
+          success: false,
+          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server.",
+        });
+      }
+
+      const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/i, "").trim();
+      const resolvedMime = mimeType || "application/pdf";
+
+      const prompt = `Ekstrak daftar akun ${role === 'teacher' ? 'Guru' : 'Siswa'} dari dokumen "${fileName || "data-pengguna"}" secara teliti.
+Untuk setiap orang, ekstrak:
+- name (string, nama lengkap)
+- email (string, email valid atau buatkan email sekolah jika tidak ada)
+- nip (string, untuk guru, kosongkan jika siswa)
+- nisn (string, untuk siswa, kosongkan jika guru)
+- className (string, untuk siswa misal "XII MIPA 1", kosongkan jika guru)
+- phone (string, opsional)
+- password (string, default "guru123" untuk guru atau "siswa123" untuk siswa jika tidak tertulis).
+
+Keluarkan hasil sebagai JSON array objek.`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: [
+          {
+            inlineData: {
+              mimeType: resolvedMime.includes("pdf") ? "application/pdf" : resolvedMime.includes("spreadsheet") || resolvedMime.includes("excel") || resolvedMime.includes("csv") ? "application/pdf" : "application/pdf",
+              data: cleanBase64,
+            },
+          },
+          prompt,
+        ],
+        config: {
+          systemInstruction: "Anda adalah sistem ekstraksi data roster sekolah Indonesia. Ekstrak nama, email, nip/nisn, dan kelas ke dalam JSON array.",
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                email: { type: Type.STRING },
+                nip: { type: Type.STRING },
+                nisn: { type: Type.STRING },
+                className: { type: Type.STRING },
+                phone: { type: Type.STRING },
+                password: { type: Type.STRING },
+              },
+              required: ["name"],
+            },
+          },
+        },
+      });
+
+      const rawText = response.text || "[]";
+      const parsed = JSON.parse(rawText);
+
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        return res.status(422).json({
+          success: false,
+          error: "Tidak ada data pengguna yang berhasil diekstrak dari file tersebut.",
+        });
+      }
+
+      const normalizedUsers = parsed.map((item: any, idx: number) => ({
+        id: `usr-imp-${Date.now()}-${idx + 1}`,
+        name: String(item.name || "").trim(),
+        email: String(item.email || `${String(item.name || "user").toLowerCase().replace(/[^a-z0-9]/g, "")}@sekolah.sch.id`).trim(),
+        role: role || "student",
+        nip: role === 'teacher' ? String(item.nip || `NIP-${Date.now()}-${idx}`).trim() : undefined,
+        nisn: role === 'student' ? String(item.nisn || `NISN-${Date.now()}-${idx}`).trim() : undefined,
+        className: role === 'student' ? String(item.className || "XII MIPA 1").trim() : undefined,
+        phone: item.phone ? String(item.phone) : undefined,
+        password: item.password ? String(item.password) : role === 'teacher' ? 'guru123' : 'siswa123',
+        status: "active",
+        avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150",
+      }));
+
+      res.json({ success: true, users: normalizedUsers });
+    } catch (err: any) {
+      console.error("Parse users file error:", err);
+      res.status(500).json({ success: false, error: err.message || "Gagal memproses file data pengguna." });
+    }
+  });
+
+  // Optional default Supabase config from server environment variables
+  app.get("/api/supabase/env", (_req, res) => {
+    res.json({
+      url: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "",
+      anonKey: process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "",
+    });
+  });
+
   // Vite middleware for development
   const vite = await createViteServer({
     server: { middlewareMode: true },

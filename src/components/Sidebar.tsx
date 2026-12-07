@@ -41,6 +41,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         return [
           { id: 'dashboard', label: 'Dashboard Platform', icon: LayoutDashboard },
           { id: 'dev_tenants', label: 'Kelola Sekolah / Tenant', icon: Building2 },
+          { id: 'dev_schema', label: 'Supabase SQL Schema', icon: Database, badge: 'SQL' },
           { id: 'dev_health', label: 'Kesehatan Server', icon: Server, badge: 'Live' },
           { id: 'dev_backup', label: 'Backup & Audit Log', icon: Database },
           { id: 'dev_ai_config', label: 'Global AI API Key', icon: Key },

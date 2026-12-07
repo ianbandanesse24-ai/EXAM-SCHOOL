@@ -39,6 +39,19 @@ import {
   MasterClass,
   RemedialSession
 } from './types';
+import {
+  SupabaseConfig,
+  SupabaseSyncStatus,
+  loadSavedSupabaseConfig,
+  saveSupabaseConfig,
+  clearSupabaseConfig,
+  testSupabaseConnection,
+  pullAllFromSupabase,
+  pushAllToSupabase,
+  upsertSupabaseRows,
+  deleteSupabaseRow,
+  syncMappers
+} from './services/supabaseSync';
 
 const extractSchoolSlugFromLocation = (): string | null => {
   if (typeof window === 'undefined') return null;
@@ -89,6 +102,213 @@ export default function App() {
   // Active Exam Taking & Result Certificate View
   const [activeExamTaking, setActiveExamTaking] = useState<Exam | null>(null);
   const [viewingResult, setViewingResult] = useState<ExamAttempt | null>(null);
+
+  // Supabase Integration State
+  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConfig>(() => loadSavedSupabaseConfig());
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseSyncStatus>(() => {
+    const saved = loadSavedSupabaseConfig();
+    if (saved.url && saved.anonKey) {
+      return {
+        state: 'syncing',
+        message: 'Menghubungkan ke project Supabase tersimpan...'
+      };
+    }
+    return {
+      state: 'unconfigured',
+      message: 'Masukkan URL Project & Anon Key Supabase untuk mengaktifkan sinkronisasi database otomatis.'
+    };
+  });
+
+  const applyPulledSupabaseData = (remote: Awaited<ReturnType<typeof pullAllFromSupabase>>) => {
+    if (remote.tenants.length > 0 || remote.users.length > 0) {
+      setTenants(remote.tenants);
+      // Always guarantee Developer super-admin login remains available
+      const hasDev = remote.users.some((u) => u.role === 'developer');
+      setUsers(hasDev ? remote.users : [...MOCK_USERS, ...remote.users]);
+    }
+    if (remote.masterClasses.length > 0) setMasterClasses(remote.masterClasses);
+    if (remote.questions.length > 0) setQuestions(remote.questions);
+    if (remote.exams.length > 0) setExams(remote.exams);
+    if (remote.attempts.length > 0) setAttempts(remote.attempts);
+    if (remote.remedials.length > 0) setRemedials(remote.remedials);
+    if (remote.auditLogs.length > 0) setAuditLogs(remote.auditLogs);
+  };
+
+  const syncRowsBackground = async (
+    table: string,
+    rows: Record<string, any>[],
+    cfgOverride?: SupabaseConfig
+  ) => {
+    const cfg = cfgOverride || supabaseConfig;
+    if (!cfg.url || !cfg.anonKey || !cfg.autoSync) return;
+    setSupabaseStatus((prev) => ({ ...prev, state: 'syncing' }));
+    try {
+      await upsertSupabaseRows(cfg, table, rows);
+      setSupabaseStatus({
+        state: 'connected',
+        message: `Tersinkronisasi otomatis ke ${cfg.url}`,
+        lastSyncedAt: new Date().toLocaleTimeString()
+      });
+    } catch (err: any) {
+      setSupabaseStatus({
+        state: 'error',
+        message: err.message || 'Gagal sinkronisasi otomatis ke Supabase.'
+      });
+    }
+  };
+
+  const deleteRowBackground = async (table: string, id: string) => {
+    if (!supabaseConfig.url || !supabaseConfig.anonKey || !supabaseConfig.autoSync) return;
+    try {
+      await deleteSupabaseRow(supabaseConfig, table, id);
+      setSupabaseStatus({
+        state: 'connected',
+        message: `Tersinkronisasi otomatis ke ${supabaseConfig.url}`,
+        lastSyncedAt: new Date().toLocaleTimeString()
+      });
+    } catch (err: any) {
+      setSupabaseStatus({
+        state: 'error',
+        message: err.message || 'Gagal menghapus data di Supabase.'
+      });
+    }
+  };
+
+  // Auto-connect & pull on app startup if Supabase config exists (localStorage or server env)
+  useEffect(() => {
+    let cancelled = false;
+    const initSupabase = async () => {
+      let cfg = loadSavedSupabaseConfig();
+      if (!cfg.url || !cfg.anonKey) {
+        try {
+          const envRes = await fetch('/api/supabase/env');
+          if (envRes.ok) {
+            const envData = await envRes.json();
+            if (envData.url && envData.anonKey) {
+              cfg = { url: envData.url, anonKey: envData.anonKey, autoSync: true };
+              saveSupabaseConfig(cfg);
+              if (!cancelled) setSupabaseConfig(cfg);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!cfg.url || !cfg.anonKey) return;
+
+      try {
+        if (!cancelled) {
+          setSupabaseStatus({ state: 'syncing', message: 'Mengambil data terbaru dari Supabase...' });
+        }
+        const remote = await pullAllFromSupabase(cfg);
+        if (cancelled) return;
+        applyPulledSupabaseData(remote);
+        setSupabaseStatus({
+          state: 'connected',
+          message: `Tersinkronisasi otomatis ke ${cfg.url}`,
+          lastSyncedAt: new Date().toLocaleTimeString()
+        });
+      } catch (err: any) {
+        if (!cancelled) {
+          setSupabaseStatus({
+            state: 'error',
+            message: err.message || 'Gagal terhubung ke Supabase.'
+          });
+        }
+      }
+    };
+    initSupabase();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSaveAndTestSupabase = async (cfg: SupabaseConfig) => {
+    setSupabaseStatus({ state: 'syncing', message: 'Menguji koneksi dan memeriksa tabel Supabase...' });
+    try {
+      await testSupabaseConnection(cfg);
+      saveSupabaseConfig(cfg);
+      setSupabaseConfig(cfg);
+      const remote = await pullAllFromSupabase(cfg);
+      // If remote is completely empty and local has developer or newly created data, push local developer user
+      if (remote.tenants.length === 0 && remote.users.length === 0) {
+        await pushAllToSupabase(cfg, {
+          tenants,
+          users,
+          masterClasses,
+          questions,
+          exams,
+          attempts,
+          remedials,
+          auditLogs
+        });
+      } else {
+        applyPulledSupabaseData(remote);
+      }
+      setSupabaseStatus({
+        state: 'connected',
+        message: `Terhubung & tersinkronisasi otomatis dengan ${cfg.url}`,
+        lastSyncedAt: new Date().toLocaleTimeString()
+      });
+      addNotification('Supabase Terhubung', 'Database berhasil tersinkronisasi otomatis dengan Supabase.', 'success');
+    } catch (err: any) {
+      setSupabaseStatus({
+        state: 'error',
+        message: err.message || 'Gagal menghubungkan ke Supabase.'
+      });
+      throw err;
+    }
+  };
+
+  const handlePullFromSupabase = async () => {
+    setSupabaseStatus({ state: 'syncing', message: 'Menarik data terbaru dari Supabase...' });
+    try {
+      const remote = await pullAllFromSupabase(supabaseConfig);
+      applyPulledSupabaseData(remote);
+      setSupabaseStatus({
+        state: 'connected',
+        message: `Tersinkronisasi otomatis ke ${supabaseConfig.url}`,
+        lastSyncedAt: new Date().toLocaleTimeString()
+      });
+    } catch (err: any) {
+      setSupabaseStatus({ state: 'error', message: err.message });
+      throw err;
+    }
+  };
+
+  const handlePushAllToSupabase = async () => {
+    setSupabaseStatus({ state: 'syncing', message: 'Mengirim seluruh data ke Supabase...' });
+    try {
+      await pushAllToSupabase(supabaseConfig, {
+        tenants,
+        users,
+        masterClasses,
+        questions,
+        exams,
+        attempts,
+        remedials,
+        auditLogs
+      });
+      setSupabaseStatus({
+        state: 'connected',
+        message: `Tersinkronisasi otomatis ke ${supabaseConfig.url}`,
+        lastSyncedAt: new Date().toLocaleTimeString()
+      });
+    } catch (err: any) {
+      setSupabaseStatus({ state: 'error', message: err.message });
+      throw err;
+    }
+  };
+
+  const handleDisconnectSupabase = () => {
+    clearSupabaseConfig();
+    setSupabaseConfig({ url: '', anonKey: '', autoSync: true });
+    setSupabaseStatus({
+      state: 'unconfigured',
+      message: 'Koneksi Supabase diputuskan. Masukkan URL Project & Anon Key untuk menyambungkan kembali.'
+    });
+  };
 
   // Listen to browser back/forward navigation
   useEffect(() => {
@@ -191,6 +411,7 @@ export default function App() {
       details
     };
     setAuditLogs((prev) => [log, ...prev]);
+    syncRowsBackground('audit_logs', [syncMappers.auditToRow(log)]);
   };
 
   // ===================== DEVELOPER HANDLERS =====================
@@ -211,29 +432,42 @@ export default function App() {
       phone: '+62 812-0000-1111'
     };
     setUsers((prev) => [newAdminUser, ...prev]);
+    syncRowsBackground('tenants', [syncMappers.tenantToRow(tenant)]);
+    syncRowsBackground('users', [syncMappers.userToRow(newAdminUser)]);
     addNotification('Sekolah Berhasil Didaftarkan', `Tenant ${tenant.name}, URL /sekolah/${tenant.slug}, dan akun Admin (${tenant.adminEmail}) aktif.`, 'success');
   };
 
   const handleUpdateTenant = (updated: SchoolTenant, adminPassword?: string) => {
     const existing = tenants.find((t) => t.id === updated.id);
     setTenants((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    syncRowsBackground('tenants', [syncMappers.tenantToRow(updated)]);
 
     // Sync Admin Sekolah account info if changed by Developer
-    setUsers((prev) =>
-      prev.map((u) => {
-        if (u.role === 'school_admin' && u.schoolId === updated.id) {
-          return {
-            ...u,
-            name: updated.adminName,
-            email: updated.adminEmail,
-            nip: updated.adminNip || u.nip,
-            school: updated.name,
-            ...(adminPassword ? { password: adminPassword } : {})
-          };
-        }
-        return u.schoolId === updated.id ? { ...u, school: updated.name } : u;
-      })
-    );
+    const mapUserForTenant = (u: User): User => {
+      if (u.role === 'school_admin' && u.schoolId === updated.id) {
+        return {
+          ...u,
+          name: updated.adminName,
+          email: updated.adminEmail,
+          nip: updated.adminNip || u.nip,
+          school: updated.name,
+          ...(adminPassword ? { password: adminPassword } : {})
+        };
+      }
+      if (u.schoolId === updated.id) {
+        return { ...u, school: updated.name };
+      }
+      return u;
+    };
+
+    const updatedUsersList = users
+      .filter((u) => u.schoolId === updated.id)
+      .map(mapUserForTenant);
+
+    setUsers((prev) => prev.map(mapUserForTenant));
+    if (updatedUsersList.length > 0) {
+      syncRowsBackground('users', updatedUsersList.map(syncMappers.userToRow));
+    }
 
     if (existing && existing.slug !== updated.slug) {
       handleRecordAudit('UPDATE_SCHOOL_URL', updated.name, `URL Portal Sekolah diubah dari /sekolah/${existing.slug} menjadi /sekolah/${updated.slug}.`);
@@ -248,6 +482,7 @@ export default function App() {
   const handleDeleteTenant = (id: string) => {
     const target = tenants.find((t) => t.id === id);
     setTenants((prev) => prev.filter((t) => t.id !== id));
+    deleteRowBackground('tenants', id);
     if (target) {
       addNotification('Sekolah Dihapus', `Tenant sekolah ${target.name} telah dinonaktifkan dari platform.`, 'warning');
     }
@@ -255,6 +490,7 @@ export default function App() {
 
   // ===================== SCHOOL ADMIN HANDLERS =====================
   const handleApproveExam = (examId: string) => {
+    const targetExam = exams.find((e) => e.id === examId);
     setExams((prev) =>
       prev.map((e) =>
         e.id === examId
@@ -262,16 +498,21 @@ export default function App() {
           : e
       )
     );
-    const approvedExam = exams.find((e) => e.id === examId);
+    if (targetExam) {
+      syncRowsBackground('exams', [
+        syncMappers.examToRow({ ...targetExam, approvedByAdmin: true, status: 'active' })
+      ]);
+    }
     handleRecordAudit(
       'APPROVE_EXAM',
-      approvedExam?.title || examId,
+      targetExam?.title || examId,
       `Admin Sekolah menyetujui jadwal ujian dan mengaktifkan token pengerjaan.`
     );
-    addNotification('Ujian Disetujui', `Ujian "${approvedExam?.title || examId}" telah disetujui dan siap dikerjakan siswa.`, 'success');
+    addNotification('Ujian Disetujui', `Ujian "${targetExam?.title || examId}" telah disetujui dan siap dikerjakan siswa.`, 'success');
   };
 
   const handleRejectExam = (examId: string) => {
+    const targetExam = exams.find((e) => e.id === examId);
     setExams((prev) =>
       prev.map((e) =>
         e.id === examId
@@ -279,29 +520,36 @@ export default function App() {
           : e
       )
     );
-    const rejectedExam = exams.find((e) => e.id === examId);
+    if (targetExam) {
+      syncRowsBackground('exams', [
+        syncMappers.examToRow({ ...targetExam, approvedByAdmin: false, status: 'draft' })
+      ]);
+    }
     handleRecordAudit(
       'REJECT_EXAM',
-      rejectedExam?.title || examId,
+      targetExam?.title || examId,
       `Admin Sekolah mengembalikan draf ujian untuk revisi guru.`
     );
-    addNotification('Ujian Dikembalikan', `Ujian "${rejectedExam?.title || examId}" dikembalikan ke draf guru untuk diperbaiki.`, 'warning');
+    addNotification('Ujian Dikembalikan', `Ujian "${targetExam?.title || examId}" dikembalikan ke draf guru untuk diperbaiki.`, 'warning');
   };
 
   const handleAddClass = (newClass: MasterClass) => {
     setMasterClasses((prev) => [newClass, ...prev]);
+    syncRowsBackground('master_classes', [syncMappers.classToRow(newClass)]);
     handleRecordAudit('ADD_MASTER_CLASS', newClass.name, `Menambahkan kelas baru pada tahun ajaran ${newClass.academicYear}.`);
     addNotification('Kelas Baru Ditambahkan', `Kelas ${newClass.name} (${newClass.major}) berhasil didaftarkan.`, 'success');
   };
 
   const handleAddUser = (user: User) => {
     setUsers((prev) => [...prev, user]);
+    syncRowsBackground('users', [syncMappers.userToRow(user)]);
     handleRecordAudit('ADD_USER', `${user.name} (${user.role})`, `Menambahkan akun baru ke sistem sekolah.`);
     addNotification('Pengguna Ditambahkan', `${user.name} (${user.role}) berhasil didaftarkan.`, 'success');
   };
 
   const handleUpdateUser = (updatedUser: User) => {
     setUsers((prev) => prev.map((u) => (u.id === updatedUser.id ? updatedUser : u)));
+    syncRowsBackground('users', [syncMappers.userToRow(updatedUser)]);
     handleRecordAudit('UPDATE_USER', updatedUser.name, `Memperbarui data / reset perangkat akun.`);
     addNotification('Akun Diperbarui', `Data akun ${updatedUser.name} berhasil diperbarui.`, 'info');
   };
@@ -309,25 +557,30 @@ export default function App() {
   // ===================== TEACHER HANDLERS =====================
   const handleAddQuestion = (q: Question) => {
     setQuestions((prev) => [q, ...prev]);
+    syncRowsBackground('questions', [syncMappers.questionToRow(q, currentUser.schoolId)]);
     addNotification('Bank Soal Diperbarui', `Soal baru level ${q.cognitiveLevel || 'C3'} untuk materi ${q.subject || 'Umum'} disimpan.`, 'success');
   };
 
   const handleDeleteQuestion = (id: string) => {
     setQuestions((prev) => prev.filter((q) => q.id !== id));
+    deleteRowBackground('questions', id);
   };
 
   const handleUpdateQuestion = (updated: Question) => {
     setQuestions((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
+    syncRowsBackground('questions', [syncMappers.questionToRow(updated, currentUser.schoolId)]);
   };
 
   const handleAddExam = (exam: Exam) => {
     setExams((prev) => [exam, ...prev]);
+    syncRowsBackground('exams', [syncMappers.examToRow(exam)]);
     handleRecordAudit('CREATE_EXAM', exam.title, `Guru ${exam.teacherName} mengajukan ujian baru dengan KKM ${exam.passingScore || 75}.`);
     addNotification('Ujian Diajukan ke Admin', `Ujian "${exam.title}" berhasil disusun dan menunggu persetujuan Admin Sekolah.`, 'info');
   };
 
   const handleAddRemedial = (rem: RemedialSession) => {
     setRemedials((prev) => [rem, ...prev]);
+    syncRowsBackground('remedial_sessions', [syncMappers.remedialToRow(rem)]);
     handleRecordAudit('CREATE_REMEDIAL', rem.examTitle, `Membuka sesi remedial untuk ${rem.studentNames.length} siswa dengan token ${rem.token}.`);
     addNotification('Sesi Remedial Dibuka', `Remedial "${rem.examTitle}" aktif dengan token ${rem.token}.`, 'success');
   };
@@ -341,6 +594,7 @@ export default function App() {
 
   const handleSubmitExamAttempt = (attempt: ExamAttempt) => {
     setAttempts((prev) => [attempt, ...prev]);
+    syncRowsBackground('exam_attempts', [syncMappers.attemptToRow(attempt)]);
     if (attempt.violations.length > 0) {
       setViolations((prev) => [...attempt.violations, ...prev]);
     }
@@ -467,6 +721,12 @@ export default function App() {
                 onRecordAudit={handleRecordAudit}
                 activeTabKey={currentTab}
                 onOpenSchoolPortal={(t) => navigateToSchoolPortal(t.slug)}
+                supabaseConfig={supabaseConfig}
+                supabaseStatus={supabaseStatus}
+                onSaveAndTestSupabase={handleSaveAndTestSupabase}
+                onPullFromSupabase={handlePullFromSupabase}
+                onPushAllToSupabase={handlePushAllToSupabase}
+                onDisconnectSupabase={handleDisconnectSupabase}
               />
             )}
 

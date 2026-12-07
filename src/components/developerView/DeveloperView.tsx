@@ -23,9 +23,19 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Upload,
-  Sliders
+  Sliders,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Link2,
+  Unlink
 } from 'lucide-react';
 import { SchoolTenant, ServerHealthMetric, AuditLog } from '../../types';
+import {
+  SupabaseConfig,
+  SupabaseSyncStatus,
+  SUPABASE_SQL_SCHEMA
+} from '../../services/supabaseSync';
 
 interface DeveloperViewProps {
   tenants: SchoolTenant[];
@@ -37,6 +47,12 @@ interface DeveloperViewProps {
   onRecordAudit: (action: string, target: string, details: string) => void;
   activeTabKey?: string;
   onOpenSchoolPortal?: (tenant: SchoolTenant) => void;
+  supabaseConfig: SupabaseConfig;
+  supabaseStatus: SupabaseSyncStatus;
+  onSaveAndTestSupabase: (cfg: SupabaseConfig) => Promise<void>;
+  onPullFromSupabase: () => Promise<void>;
+  onPushAllToSupabase: () => Promise<void>;
+  onDisconnectSupabase: () => void;
 }
 
 export const DeveloperView: React.FC<DeveloperViewProps> = ({
@@ -49,11 +65,18 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   onRecordAudit,
   activeTabKey,
   onOpenSchoolPortal,
+  supabaseConfig,
+  supabaseStatus,
+  onSaveAndTestSupabase,
+  onPullFromSupabase,
+  onPushAllToSupabase,
+  onDisconnectSupabase,
 }) => {
-  const [activeTab, setActiveTab] = useState<'tenants' | 'health' | 'backup' | 'config'>('tenants');
+  const [activeTab, setActiveTab] = useState<'tenants' | 'schema' | 'health' | 'backup' | 'config'>('tenants');
 
   React.useEffect(() => {
     if (activeTabKey === 'dev_tenants') setActiveTab('tenants');
+    else if (activeTabKey === 'dev_schema') setActiveTab('schema');
     else if (activeTabKey === 'dev_health') setActiveTab('health');
     else if (activeTabKey === 'dev_backup') setActiveTab('backup');
     else if (activeTabKey === 'dev_ai_config') setActiveTab('config');
@@ -63,6 +86,19 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingTenant, setEditingTenant] = useState<SchoolTenant | null>(null);
   const [notification, setNotification] = useState<string | null>(null);
+
+  // Supabase Form States
+  const [sbUrl, setSbUrl] = useState(supabaseConfig.url);
+  const [sbAnonKey, setSbAnonKey] = useState(supabaseConfig.anonKey);
+  const [sbAutoSync, setSbAutoSync] = useState(supabaseConfig.autoSync);
+  const [showAnonKey, setShowAnonKey] = useState(false);
+  const [isTestingSupabase, setIsTestingSupabase] = useState(false);
+
+  React.useEffect(() => {
+    setSbUrl(supabaseConfig.url);
+    setSbAnonKey(supabaseConfig.anonKey);
+    setSbAutoSync(supabaseConfig.autoSync);
+  }, [supabaseConfig]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Form states for creating new tenant
@@ -246,7 +282,7 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
         </div>
 
         {/* Segmented Tab Controls */}
-        <div className="flex items-center gap-1.5 p-1 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-800 rounded-xl">
+        <div className="flex flex-wrap items-center gap-1.5 p-1 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-800 rounded-xl">
           <button
             onClick={() => setActiveTab('tenants')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
@@ -255,6 +291,15 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
           >
             <Building2 className="w-3.5 h-3.5" />
             <span>Kelola Sekolah ({tenants.length})</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('schema')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'schema' ? 'bg-[#1B3644] text-white shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+            }`}
+          >
+            <Database className="w-3.5 h-3.5 text-teal-500" />
+            <span>Supabase & SQL</span>
           </button>
           <button
             onClick={() => setActiveTab('health')}
@@ -528,6 +573,244 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                 Sesuai standar operasional kepatuhan data sekolah, akun Developer berfokus pada infrastruktur platform, kuota AI, dan stabilitas server. Developer tidak diizinkan mengubah jawaban atau nilai ujian siswa kecuali untuk perbaikan teknis berizin resmi, dan seluruh aktivitas tercatat di Audit Log permanen.
               </p>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: Supabase Connection, Auto-Sync & SQL Schema */}
+      {activeTab === 'schema' && (
+        <div className="space-y-6">
+          {/* Status Hero */}
+          <div className="bg-gradient-to-r from-[#1B3644] to-[#2D5A70] text-white p-6 rounded-3xl shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
+                    supabaseStatus.state === 'connected'
+                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                      : supabaseStatus.state === 'syncing'
+                      ? 'bg-sky-500/20 text-sky-200 border-sky-400/40'
+                      : supabaseStatus.state === 'error'
+                      ? 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                      : 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+                  }`}
+                >
+                  {supabaseStatus.state === 'connected'
+                    ? '● Terhubung & Sinkron Otomatis'
+                    : supabaseStatus.state === 'syncing'
+                    ? '⟳ Sedang Sinkronisasi...'
+                    : supabaseStatus.state === 'error'
+                    ? '✕ Koneksi / Tabel Bermasalah'
+                    : '○ Belum Terkonfigurasi'}
+                </span>
+                {supabaseStatus.lastSyncedAt && (
+                  <span className="text-[11px] text-teal-200">
+                    Sinkron terakhir: {supabaseStatus.lastSyncedAt}
+                  </span>
+                )}
+              </div>
+              <h3 className="text-lg font-bold">Koneksi Database Supabase (PostgreSQL)</h3>
+              <p className="text-xs text-slate-300 max-w-2xl">
+                {supabaseStatus.message}
+              </p>
+            </div>
+
+            {supabaseConfig.url && supabaseConfig.anonKey && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setIsTestingSupabase(true);
+                    try {
+                      await onPullFromSupabase();
+                      setNotification('Data terbaru berhasil ditarik dari Supabase!');
+                    } catch (err: any) {
+                      setNotification(`Gagal menarik data: ${err.message}`);
+                    } finally {
+                      setIsTestingSupabase(false);
+                    }
+                  }}
+                  disabled={isTestingSupabase}
+                  className="px-3.5 py-2 bg-white/15 hover:bg-white/25 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer border border-white/20 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isTestingSupabase ? 'animate-spin' : ''}`} />
+                  <span>Tarik Data</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setIsTestingSupabase(true);
+                    try {
+                      await onPushAllToSupabase();
+                      setNotification('Seluruh data aplikasi berhasil disinkronkan ke Supabase!');
+                    } catch (err: any) {
+                      setNotification(`Gagal sinkronisasi: ${err.message}`);
+                    } finally {
+                      setIsTestingSupabase(false);
+                    }
+                  }}
+                  disabled={isTestingSupabase}
+                  className="px-4 py-2 bg-teal-500 hover:bg-teal-400 text-[#11242E] rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Sinkronkan Semua Sekarang</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Credentials Input Form: URL Project & Anon Key Supabase */}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setIsTestingSupabase(true);
+              try {
+                await onSaveAndTestSupabase({
+                  url: sbUrl.trim(),
+                  anonKey: sbAnonKey.trim(),
+                  autoSync: sbAutoSync
+                });
+                setNotification('URL Project & Anon Key Supabase berhasil disimpan, terhubung, dan sinkronisasi otomatis aktif!');
+              } catch (err: any) {
+                setNotification(`Gagal menghubungkan Supabase: ${err.message}`);
+              } finally {
+                setIsTestingSupabase(false);
+              }
+            }}
+            className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
+              <div className="flex items-center gap-2">
+                <Link2 className="w-4 h-4 text-teal-600" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Pengaturan URL Project & Anon Key Supabase
+                </h3>
+              </div>
+              {supabaseConfig.url && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDisconnectSupabase();
+                    setSbUrl('');
+                    setSbAnonKey('');
+                    setNotification('Koneksi Supabase telah diputuskan.');
+                  }}
+                  className="px-2.5 py-1 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Unlink className="w-3 h-3" />
+                  <span>Putuskan Koneksi</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  URL Project Supabase
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={sbUrl}
+                  onChange={(e) => setSbUrl(e.target.value)}
+                  placeholder="https://xxxxxxxxxxxx.supabase.co"
+                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 font-mono text-xs text-slate-800 dark:text-slate-100"
+                />
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Diambil dari Supabase Dashboard → Project Settings → API → Project URL.
+                </p>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Supabase Anon Key (Public / Publishable)
+                </label>
+                <div className="relative">
+                  <input
+                    type={showAnonKey ? 'text' : 'password'}
+                    required
+                    value={sbAnonKey}
+                    onChange={(e) => setSbAnonKey(e.target.value)}
+                    placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 pr-10 font-mono text-xs text-slate-800 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAnonKey(!showAnonKey)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    title={showAnonKey ? 'Sembunyikan Key' : 'Tampilkan Key'}
+                  >
+                    {showAnonKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Diambil dari Supabase Dashboard → Project Settings → API → anon public key.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sbAutoSync}
+                  onChange={(e) => setSbAutoSync(e.target.checked)}
+                  className="w-4 h-4 text-teal-600 rounded"
+                />
+                <span>Aktifkan Sinkronisasi Otomatis setiap ada perubahan sekolah, pengguna, soal, atau ujian</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isTestingSupabase}
+                className="px-5 py-2.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer shadow-md disabled:opacity-50"
+              >
+                {isTestingSupabase ? (
+                  <>
+                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    <span>Menguji & Menyambungkan...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle className="w-4 h-4 text-teal-400" />
+                    <span>Simpan & Hubungkan Supabase</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+
+          {/* SQL Schema Card */}
+          <div className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-700">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-teal-600" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Skema SQL Database Supabase (PostgreSQL)
+                  </h3>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Salin skrip SQL di bawah ini, lalu jalankan di menu <strong>SQL Editor</strong> pada dashboard Supabase sebelum menekan tombol hubungkan.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(SUPABASE_SQL_SCHEMA);
+                  setNotification('Skrip SQL Schema Supabase berhasil disalin ke clipboard!');
+                  setTimeout(() => setNotification(null), 4000);
+                }}
+                className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Salin Skrip SQL</span>
+              </button>
+            </div>
+
+            <pre className="p-4 bg-slate-900 text-teal-300 font-mono text-xs rounded-2xl overflow-x-auto max-h-[440px] leading-relaxed">
+              {SUPABASE_SQL_SCHEMA}
+            </pre>
           </div>
         </div>
       )}
