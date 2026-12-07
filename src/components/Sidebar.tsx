@@ -4,7 +4,7 @@ import {
   Building2, 
   Server, 
   Database, 
-  Key, 
+  Sliders, 
   CheckCircle2, 
   Building, 
   Users, 
@@ -44,7 +44,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           { id: 'dev_schema', label: 'Supabase SQL Schema', icon: Database, badge: 'SQL' },
           { id: 'dev_health', label: 'Kesehatan Server', icon: Server, badge: 'Live' },
           { id: 'dev_backup', label: 'Backup & Audit Log', icon: Database },
-          { id: 'dev_ai_config', label: 'Global AI API Key', icon: Key },
+          { id: 'dev_ai_config', label: 'Kebijakan Engine AI', icon: Sliders },
         ];
       case 'school_admin':
         return [

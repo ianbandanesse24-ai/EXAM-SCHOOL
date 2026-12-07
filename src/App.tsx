@@ -174,25 +174,23 @@ export default function App() {
     }
   };
 
-  // Auto-connect & pull on app startup if Supabase config exists (localStorage or server env)
+  // Auto-connect & pull on app startup (prefer server Secrets if configured, else saved localStorage config)
   useEffect(() => {
     let cancelled = false;
     const initSupabase = async () => {
       let cfg = loadSavedSupabaseConfig();
-      if (!cfg.url || !cfg.anonKey) {
-        try {
-          const envRes = await fetch('/api/supabase/env');
-          if (envRes.ok) {
-            const envData = await envRes.json();
-            if (envData.url && envData.anonKey) {
-              cfg = { url: envData.url, anonKey: envData.anonKey, autoSync: true };
-              saveSupabaseConfig(cfg);
-              if (!cancelled) setSupabaseConfig(cfg);
-            }
+      try {
+        const envRes = await fetch('/api/supabase/env');
+        if (envRes.ok) {
+          const envData = await envRes.json();
+          if (envData.url && envData.anonKey) {
+            cfg = { url: envData.url, anonKey: envData.anonKey, autoSync: cfg.autoSync ?? true };
+            saveSupabaseConfig(cfg);
+            if (!cancelled) setSupabaseConfig(cfg);
           }
-        } catch {
-          // ignore
         }
+      } catch {
+        // ignore
       }
 
       if (!cfg.url || !cfg.anonKey) return;

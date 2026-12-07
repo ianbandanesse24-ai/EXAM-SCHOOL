@@ -5,6 +5,8 @@ import { fileURLToPath } from "url";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import * as XLSX from "xlsx";
+import mammoth from "mammoth";
 
 dotenv.config();
 
@@ -15,15 +17,21 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Initialize Gemini AI client
-  const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY || "",
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
+  // Create Gemini AI client directly from server Secrets (process.env.GEMINI_API_KEY)
+  const getGeminiClient = () => {
+    const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+      throw new Error("GEMINI_API_KEY belum dikonfigurasi pada panel Settings > Secrets.");
+    }
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
       },
-    },
-  });
+    });
+  };
 
   const sanitizeSvgToDataUrl = (rawSvg: string): string => {
     let svg = (rawSvg || "").trim();
@@ -46,6 +54,55 @@ async function startServer() {
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   };
 
+  const extractBase64Payload = (raw: string): { mimeFromUri: string; base64: string; buffer: Buffer } => {
+    const trimmed = (raw || "").trim();
+    const match = trimmed.match(/^data:([^,;]*)(?:;[^,]*)?;base64,(.*)$/is);
+    const mimeFromUri = match ? (match[1] || "").trim().toLowerCase() : "";
+    const base64 = (match ? match[2] : trimmed).replace(/\s+/g, "");
+    const buffer = base64 ? Buffer.from(base64, "base64") : Buffer.alloc(0);
+    return { mimeFromUri, base64, buffer };
+  };
+
+  const isPdfBuffer = (buf: Buffer): boolean => {
+    if (!buf || buf.length < 5) return false;
+    return buf.subarray(0, Math.min(buf.length, 1024)).toString("latin1").includes("%PDF-");
+  };
+
+  const extractReadableTextFromLegacyDoc = (buf: Buffer): string => {
+    const asUtf8 = buf.toString("utf8");
+    // HTML / XML / MHTML / plain text disguised as .doc
+    if (/<html|<table|<tr|<td|<\?xml/i.test(asUtf8)) {
+      return asUtf8
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<\/(tr|p|div|li|h[1-6])>/gi, "\n")
+        .replace(/<\/(td|th)>/gi, "\t")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+    // RTF disguised as .doc
+    if (asUtf8.trimStart().startsWith("{\\rtf")) {
+      return asUtf8
+        .replace(/\\par[d]?/g, "\n")
+        .replace(/\\tab/g, "\t")
+        .replace(/\\[a-z]+-?\d*\s?/gi, "")
+        .replace(/[{}]/g, "")
+        .trim();
+    }
+    // Binary OLE2 .doc: extract UTF-16LE & ASCII printable runs
+    const utf16Text = buf.toString("utf16le");
+    const utf16Runs = (utf16Text.match(/[\w\s@.,:;()\-/+]{5,}/g) || [])
+      .map((s) => s.trim())
+      .filter((s) => /[a-zA-Z0-9]{3,}/.test(s));
+    const asciiText = buf.toString("latin1");
+    const asciiRuns = (asciiText.match(/[A-Za-z0-9@._\-,\t :/()]{6,}/g) || [])
+      .map((s) => s.trim())
+      .filter((s) => /[a-zA-Z0-9]{3,}/.test(s) && !/Microsoft|Word\.Document|Root Entry|SummaryInformation/i.test(s));
+    return [...utf16Runs, ...asciiRuns].join("\n").slice(0, 60000).trim();
+  };
+
   // API endpoint for generating exam questions using Gemini AI
   app.post("/api/gemini/generate-questions", async (req, res) => {
     try {
@@ -65,90 +122,37 @@ async function startServer() {
       - points (number, default 10)
       `;
 
-      let questions: any[] = [];
-
-      if (process.env.GEMINI_API_KEY) {
-        try {
-          const response = await ai.models.generateContent({
-            model: "gemini-4-hydrogen",
-            contents: prompt,
-            config: {
-              systemInstruction: "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only.",
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    type: { type: Type.STRING, description: "multiple_choice, essay, or true_false" },
-                    question: { type: Type.STRING },
-                    options: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                      description: "4 options for multiple choice or 2 for true_false, empty for essay"
-                    },
-                    correctAnswer: { type: Type.STRING },
-                    explanation: { type: Type.STRING },
-                    points: { type: Type.INTEGER }
-                  },
-                }
-              }
-            },
-          });
-
-          const text = response.text || "[]";
-          questions = JSON.parse(text);
-        } catch (apiErr: any) {
-          console.warn("Gemini API call failed, using high-quality curriculum fallback:", apiErr.message);
-        }
-      }
-
-      // If Gemini did not return questions or failed, generate high-quality curriculum questions
-      if (!questions || questions.length === 0) {
-        const sampleCount = count || 5;
-        const curTopic = topic || subject || "Matematika";
-        const generatedList = [];
-
-        for (let i = 1; i <= sampleCount; i++) {
-          if (i % 3 === 1) {
-            generatedList.push({
-              id: `q-gen-${Date.now()}-${i}`,
-              type: "multiple_choice",
-              question: `[HOTS - ${subject}] Pada materi ${curTopic}, manakah pernyataan berikut yang paling tepat mengenai analisis konsep dasar dan penerapannya?`,
-              options: [
-                `Pernyataan A: Mengoptimalkan fungsi hubungan variabel dengan nilai konstan`,
-                `Pernyataan B: Mengeliminasi faktor pembagi pada saat kondisi limit tercapai`,
-                `Pernyataan C: Mempertahankan keseimbangan persamaan dengan penurunan orde kedua`,
-                `Pernyataan D: Mengintegrasikan nilai batas pada interval tertutup [0, 1]`
-              ],
-              correctAnswer: `Pernyataan A: Mengoptimalkan fungsi hubungan variabel dengan nilai konstan`,
-              explanation: `Berdasarkan kaidah teori kurikulum ${grade} pada topik ${curTopic}, pendekatan ini memastikan akurasi analitis sesuai silabus standar nasional.`,
-              points: 20
-            });
-          } else if (i % 3 === 2) {
-            generatedList.push({
-              id: `q-gen-${Date.now()}-${i}`,
-              type: "true_false",
-              question: `Apakah penerapan hukum dan dalil pada topik "${curTopic}" selalu menghasilkan kesimpulan invarian pada seluruh kondisi sistem tertutup?`,
-              options: ["Benar", "Salah"],
-              correctAnswer: "Benar",
-              explanation: `Pada kondisi sistem tertutup ideal sesuai standar kompetensi ${grade}, prinsip invarian hukum kekekalan selalu berlaku.`,
-              points: 15
-            });
-          } else {
-            generatedList.push({
-              id: `q-gen-${Date.now()}-${i}`,
-              type: "essay",
-              question: `Uraikan secara komprehensif langkah-langkah pembuktian atau penyelesaian studi kasus terkait "${curTopic}" beserta interpretasi hasilnya!`,
-              correctAnswer: `1. Identifikasi variabel diketahui dan ditanyakan. 2. Terapkan rumus/model matematis standar. 3. Substitusikan nilai batas dan hitung teliti. 4. Berikan kesimpulan aplikatif.`,
-              explanation: `Penilaian esai mencakup ketepatan formulasi (40%), langkah pengerjaan (40%), dan ketepatan kesimpulan (20%).`,
-              points: 30
-            });
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: prompt,
+        config: {
+          systemInstruction: "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only.",
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                type: { type: Type.STRING, description: "multiple_choice, essay, or true_false" },
+                question: { type: Type.STRING },
+                options: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "4 options for multiple choice or 2 for true_false, empty for essay"
+                },
+                correctAnswer: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                points: { type: Type.INTEGER }
+              },
+            }
           }
-        }
-        questions = generatedList;
-      }
+        },
+      });
+
+      const text = response.text || "[]";
+      const questions = JSON.parse(text);
 
       res.json({ success: true, questions });
     } catch (error: any) {
@@ -179,7 +183,13 @@ async function startServer() {
         });
       }
 
-      const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, "").trim();
+      const { base64: cleanBase64, buffer: pdfBuffer } = extractBase64Payload(pdfBase64);
+      if (!cleanBase64 || pdfBuffer.length === 0 || !isPdfBuffer(pdfBuffer)) {
+        return res.status(400).json({
+          success: false,
+          error: "File PDF kosong, rusak, atau bukan dokumen PDF yang valid.",
+        });
+      }
 
       const prompt = `Baca dan ekstrak SELURUH butir soal dari file PDF ujian "${fileName || "soal-ujian.pdf"}" (Mata Pelajaran: "${subject || "Umum"}", Kelas: "${grade || "SMA"}").
 Aturan ekstraksi wajib:
@@ -192,6 +202,7 @@ Aturan ekstraksi wajib:
 7. Tentukan "difficulty" dari pilihan: "Mudah", "Sedang", "Sulit".
 8. Jika teks soal merujuk pada gambar, grafik, tabel, bangun ruang, atau diagram (misal "Perhatikan gambar berikut"), set "needsIllustration": true dan isi "illustrationHint" dengan deskripsi visual diagram yang sesuai dengan soal tersebut agar dapat dibuatkan gambar otomatisnya.`;
 
+      const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
         contents: [
@@ -346,6 +357,7 @@ Ketentuan wajib SVG:
 - Gunakan tipografi SVG yang rapi (font-family="sans-serif"), warna palet sekolah yang harmonis (#1B3644, #0D9488, #2563EB, #D97706, #DC2626), garis tegas, panah/label terbaca, dan tanpa teks bertumpuk.
 - JANGAN menyertakan tag <script>, event handler, atau URL eksternal.`;
 
+      const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
         contents: prompt,
@@ -400,8 +412,16 @@ Ketentuan wajib SVG:
         });
       }
 
-      const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/i, "").trim();
-      const resolvedMime = mimeType || "application/pdf";
+      const { mimeFromUri, base64: cleanBase64, buffer: fileBuffer } = extractBase64Payload(fileBase64);
+      if (!cleanBase64 || fileBuffer.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "File yang diunggah kosong atau rusak. Silakan pilih ulang file yang valid.",
+        });
+      }
+
+      const ext = path.extname(String(fileName || "")).toLowerCase();
+      const resolvedMime = (mimeType || mimeFromUri || "").toLowerCase();
 
       const prompt = `Ekstrak daftar akun ${role === 'teacher' ? 'Guru' : 'Siswa'} dari dokumen "${fileName || "data-pengguna"}" secara teliti.
 Untuk setiap orang, ekstrak:
@@ -415,17 +435,126 @@ Untuk setiap orang, ekstrak:
 
 Keluarkan hasil sebagai JSON array objek.`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: [
+      let geminiContents: any;
+
+      const isSpreadsheetFile =
+        [".xlsx", ".xls", ".xlsm", ".xlsb", ".ods", ".csv"].includes(ext) ||
+        resolvedMime.includes("spreadsheet") ||
+        resolvedMime.includes("excel") ||
+        resolvedMime === "text/csv";
+      const isDocxFile =
+        ext === ".docx" ||
+        resolvedMime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      const isLegacyDocFile = ext === ".doc" || resolvedMime === "application/msword";
+      const isImageFile =
+        [".png", ".jpg", ".jpeg", ".webp"].includes(ext) ||
+        ["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(resolvedMime);
+      const isTextFile = [".txt", ".tsv", ".json"].includes(ext) || (resolvedMime.startsWith("text/") && !isSpreadsheetFile);
+      const isPdfFile =
+        ext === ".pdf" ||
+        isPdfBuffer(fileBuffer) ||
+        (!isSpreadsheetFile && !isDocxFile && !isLegacyDocFile && !isImageFile && !isTextFile && resolvedMime === "application/pdf");
+
+      if (isPdfFile) {
+        if (!isPdfBuffer(fileBuffer)) {
+          return res.status(400).json({
+            success: false,
+            error: "File PDF kosong atau formatnya rusak. Pastikan file benar-benar dokumen PDF yang valid.",
+          });
+        }
+        geminiContents = [
           {
             inlineData: {
-              mimeType: resolvedMime.includes("pdf") ? "application/pdf" : resolvedMime.includes("spreadsheet") || resolvedMime.includes("excel") || resolvedMime.includes("csv") ? "application/pdf" : "application/pdf",
+              mimeType: "application/pdf",
               data: cleanBase64,
             },
           },
           prompt,
-        ],
+        ];
+      } else if (isImageFile) {
+        const imgMime =
+          ext === ".png" || resolvedMime === "image/png"
+            ? "image/png"
+            : ext === ".webp" || resolvedMime === "image/webp"
+            ? "image/webp"
+            : "image/jpeg";
+        geminiContents = [
+          {
+            inlineData: {
+              mimeType: imgMime,
+              data: cleanBase64,
+            },
+          },
+          prompt,
+        ];
+      } else if (isSpreadsheetFile) {
+        const workbook = XLSX.read(fileBuffer, { type: "buffer" });
+        const sheetTexts = workbook.SheetNames.map((sheetName) => {
+          const sheet = workbook.Sheets[sheetName];
+          const csv = XLSX.utils.sheet_to_csv(sheet, { blankrows: false });
+          return `=== Sheet: ${sheetName} ===\n${csv}`;
+        })
+          .join("\n\n")
+          .trim();
+
+        if (!sheetTexts) {
+          return res.status(422).json({
+            success: false,
+            error: "File Excel/CSV tidak berisi data baris yang terbaca.",
+          });
+        }
+
+        geminiContents = `${prompt}\n\nBerikut isi tabel dari file "${fileName || "spreadsheet"}":\n\n${sheetTexts.slice(0, 120000)}`;
+      } else if (isDocxFile) {
+        const docResult = await mammoth.extractRawText({ buffer: fileBuffer });
+        const extractedText = (docResult.value || "").trim();
+        if (!extractedText) {
+          return res.status(422).json({
+            success: false,
+            error: "Dokumen Word (.docx) tidak berisi teks yang dapat dibaca.",
+          });
+        }
+        geminiContents = `${prompt}\n\nBerikut isi dokumen Word "${fileName || "dokumen.docx"}":\n\n${extractedText.slice(0, 120000)}`;
+      } else if (isLegacyDocFile) {
+        let extractedText = "";
+        try {
+          const docResult = await mammoth.extractRawText({ buffer: fileBuffer });
+          extractedText = (docResult.value || "").trim();
+        } catch {
+          extractedText = extractReadableTextFromLegacyDoc(fileBuffer);
+        }
+        if (!extractedText || extractedText.length < 5) {
+          return res.status(422).json({
+            success: false,
+            error: "File .doc biner lama tidak memiliki teks yang bisa dibaca. Silakan simpan ulang sebagai .docx, .xlsx, .csv, atau .pdf.",
+          });
+        }
+        geminiContents = `${prompt}\n\nBerikut isi dokumen "${fileName || "dokumen.doc"}":\n\n${extractedText.slice(0, 120000)}`;
+      } else if (isTextFile) {
+        const plainText = fileBuffer.toString("utf8").trim();
+        if (!plainText) {
+          return res.status(422).json({
+            success: false,
+            error: "File teks yang diunggah kosong.",
+          });
+        }
+        geminiContents = `${prompt}\n\nBerikut isi file "${fileName || "data.txt"}":\n\n${plainText.slice(0, 120000)}`;
+      } else {
+        // Fallback: try reading as spreadsheet/text before failing cleanly
+        const plainFallback = fileBuffer.toString("utf8").trim();
+        if (!plainFallback || /\uFFFD{5,}/.test(plainFallback)) {
+          return res.status(400).json({
+            success: false,
+            error: `Format file "${ext || resolvedMime || "tidak dikenal"}" tidak didukung. Gunakan file PDF, Word (.docx), Excel (.xlsx/.xls), CSV, atau TXT.`,
+          });
+        }
+        geminiContents = `${prompt}\n\nBerikut isi file "${fileName || "data"}":\n\n${plainFallback.slice(0, 120000)}`;
+      }
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: geminiContents,
         config: {
           systemInstruction: "Anda adalah sistem ekstraksi data roster sekolah Indonesia. Ekstrak nama, email, nip/nisn, dan kelas ke dalam JSON array.",
           responseMimeType: "application/json",
@@ -479,11 +608,24 @@ Keluarkan hasil sebagai JSON array objek.`;
     }
   });
 
-  // Optional default Supabase config from server environment variables
-  app.get("/api/supabase/env", (_req, res) => {
+  // Read-only secrets configuration status (booleans only, never exposes secret values)
+  app.get("/api/secrets/status", (_req, res) => {
+    const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
+    const supabaseAnonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "").trim();
     res.json({
-      url: process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "",
-      anonKey: process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "",
+      geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()),
+      supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
+    });
+  });
+
+  // Optional default Supabase config from server environment variables / Secrets
+  app.get("/api/supabase/env", (_req, res) => {
+    const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
+    const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || "").trim();
+    res.json({
+      url,
+      anonKey,
+      fromSecret: Boolean(url && anonKey),
     });
   });
 

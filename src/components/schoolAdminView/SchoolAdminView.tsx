@@ -76,6 +76,8 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
   const [showAddClassModal, setShowAddClassModal] = useState(false);
   const [showAddUserModal, setShowAddUserModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [isImportingUsers, setIsImportingUsers] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
 
   // New Class Form
   const [newClassName, setNewClassName] = useState('XII MIPA 3');
@@ -695,18 +697,33 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
                 Upload Data Roster (PDF / Doc / Excel / CSV)
               </h3>
-              <button onClick={() => setShowImportModal(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+              <button
+                onClick={() => {
+                  if (!isImportingUsers) {
+                    setShowImportModal(false);
+                    setImportError(null);
+                  }
+                }}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="space-y-3 text-xs">
+              {importError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 text-xs font-medium">
+                  {importError}
+                </div>
+              )}
+
               <div>
                 <label className="block font-semibold mb-1">Target Peran Pengguna</label>
                 <select
                   id="import-role-select"
                   defaultValue="student"
-                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2 font-medium"
+                  disabled={isImportingUsers}
+                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2 font-medium disabled:opacity-60"
                 >
                   <option value="student">Siswa (Otomatis ekstrak Nama, NISN, Kelas, Email)</option>
                   <option value="teacher">Guru (Otomatis ekstrak Nama, NIP, Email)</option>
@@ -715,15 +732,27 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
               <div
                 onClick={() => {
+                  if (isImportingUsers) return;
                   const fileInput = document.createElement('input');
                   fileInput.type = 'file';
                   fileInput.accept = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt';
                   fileInput.onchange = async (evt: any) => {
                     const file = evt.target.files?.[0];
                     if (!file) return;
+                    if (file.size === 0) {
+                      setImportError(`File "${file.name}" kosong (0 byte). Silakan pilih file yang berisi data.`);
+                      return;
+                    }
                     const roleSelect = (document.getElementById('import-role-select') as HTMLSelectElement)?.value || 'student';
-                    
+
+                    setImportError(null);
+                    setIsImportingUsers(true);
+
                     const reader = new FileReader();
+                    reader.onerror = () => {
+                      setIsImportingUsers(false);
+                      setImportError(`Gagal membaca file "${file.name}" dari perangkat.`);
+                    };
                     reader.onload = async () => {
                       const base64 = String(reader.result || '');
                       setNotification(`Memproses dan membaca file ${file.name} dengan AI...`);
@@ -734,7 +763,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                           body: JSON.stringify({
                             fileBase64: base64,
                             fileName: file.name,
-                            mimeType: file.type || 'application/pdf',
+                            mimeType: file.type || '',
                             role: roleSelect
                           })
                         });
@@ -751,21 +780,30 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                           });
                         });
                         setShowImportModal(false);
+                        setImportError(null);
                         setNotification(`Berhasil mengimpor ${importedUsers.length} akun ${roleSelect === 'teacher' ? 'Guru' : 'Siswa'} dari file ${file.name}!`);
                       } catch (err: any) {
-                        setNotification(`Gagal import file: ${err.message}`);
+                        const msg = err.message || 'Gagal memproses file roster.';
+                        setImportError(msg);
+                        setNotification(`Gagal import file: ${msg}`);
+                      } finally {
+                        setIsImportingUsers(false);
                       }
                     };
                     reader.readAsDataURL(file);
                   };
                   fileInput.click();
                 }}
-                className="border-2 border-dashed border-teal-300 dark:border-teal-800 hover:border-teal-500 bg-teal-50/40 dark:bg-teal-950/20 rounded-2xl p-6 text-center cursor-pointer transition-colors space-y-2"
+                className={`border-2 border-dashed border-teal-300 dark:border-teal-800 hover:border-teal-500 bg-teal-50/40 dark:bg-teal-950/20 rounded-2xl p-6 text-center transition-colors space-y-2 ${
+                  isImportingUsers ? 'opacity-60 cursor-wait' : 'cursor-pointer'
+                }`}
               >
                 <div className="w-10 h-10 rounded-2xl bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300 flex items-center justify-center mx-auto">
-                  <Upload className="w-5 h-5" />
+                  <Upload className={`w-5 h-5 ${isImportingUsers ? 'animate-bounce' : ''}`} />
                 </div>
-                <p className="font-bold text-slate-800 dark:text-slate-100">Klik untuk Pilih File (PDF, Word, Excel, CSV)</p>
+                <p className="font-bold text-slate-800 dark:text-slate-100">
+                  {isImportingUsers ? 'Sedang membaca & mengekstrak data file...' : 'Klik untuk Pilih File (PDF, Word, Excel, CSV)'}
+                </p>
                 <p className="text-[11px] text-slate-400">AI akan otomatis membaca nama, NIP/NISN, kelas, dan email.</p>
               </div>
             </div>

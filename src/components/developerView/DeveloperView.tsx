@@ -3,7 +3,6 @@ import {
   Building2, 
   Server, 
   ShieldCheck, 
-  Key, 
   Database, 
   Plus, 
   Search, 
@@ -119,9 +118,18 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   // Edit tenant modal states
   const [editAdminPassword, setEditAdminPassword] = useState('');
 
-  // Global AI Config state
-  const [geminiApiKey, setGeminiApiKey] = useState('AIzaSyD-StandardPlatformKey-Embedded');
+  // Global AI Rate Limit & Server Secrets Status
   const [aiRateLimitRpm, setAiRateLimitRpm] = useState(120);
+  const [secretsStatus, setSecretsStatus] = useState<{ geminiConfigured: boolean; supabaseConfigured: boolean } | null>(null);
+
+  React.useEffect(() => {
+    fetch('/api/secrets/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setSecretsStatus(data);
+      })
+      .catch(() => {});
+  }, []);
 
   const filteredTenants = tenants.filter((t) => 
     t.name.toLowerCase().includes(search.toLowerCase()) || 
@@ -325,8 +333,8 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
               activeTab === 'config' ? 'bg-[#1B3644] text-white shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
             }`}
           >
-            <Key className="w-3.5 h-3.5" />
-            <span>Global AI API Key</span>
+            <Sliders className="w-3.5 h-3.5" />
+            <span>Kebijakan Engine AI</span>
           </button>
         </div>
       </div>
@@ -864,27 +872,37 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Global AI API Config */}
+      {/* TAB 4: Global AI Engine Policy (Managed via Server Secrets) */}
       {activeTab === 'config' && (
         <div className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs max-w-2xl space-y-4">
           <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
             <Sparkles className="w-4 h-4 text-teal-600" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Konfigurasi Engine AI Platform (Gemini 4)</h3>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Kebijakan Engine AI Platform (Gemini 4)</h3>
           </div>
 
-          <div className="space-y-3 text-xs">
-            <div>
-              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                API Key Layanan AI Global (Proxy Server)
-              </label>
-              <input
-                type="password"
-                value={geminiApiKey}
-                onChange={(e) => setGeminiApiKey(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100 font-mono"
-              />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Disuntikkan secara aman via runtime environment variable `process.env.GEMINI_API_KEY`.
+          <div className="space-y-4 text-xs">
+            <div className="p-4 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800/50 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-teal-600" />
+                  Kredensial AI Tersimpan di Secrets Server
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                    secretsStatus?.geminiConfigured
+                      ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {secretsStatus === null
+                    ? 'Memeriksa...'
+                    : secretsStatus.geminiConfigured
+                    ? '● Aktif di Secrets'
+                    : '○ Belum Diatur di Secrets'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                API Key Gemini dikelola secara aman langsung melalui panel <strong>Settings &gt; Secrets</strong> (<span className="font-mono">GEMINI_API_KEY</span>) pada runtime server dan tidak pernah disimpan atau dikirim ke browser.
               </p>
             </div>
 
@@ -900,16 +918,16 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
               />
             </div>
 
-            <div className="pt-3">
+            <div className="pt-2">
               <button
                 onClick={() => {
                   onRecordAudit('UPDATE_AI_CONFIG', 'Gemini AI Engine', `Memperbarui batas RPM menjadi ${aiRateLimitRpm}`);
-                  setNotification('Konfigurasi API AI global berhasil diperbarui!');
+                  setNotification('Kebijakan Engine AI global berhasil disimpan!');
                   setTimeout(() => setNotification(null), 3000);
                 }}
                 className="px-5 py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer"
               >
-                Simpan Konfigurasi AI
+                Simpan Kebijakan AI
               </button>
             </div>
           </div>
