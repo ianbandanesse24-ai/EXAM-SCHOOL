@@ -1,0 +1,6 @@
+{
+  "name": "ExamGuard ID - Secure School Examination System",
+  "description": "Secure anti-cheat school examination platform with AI question bank generation, live camera monitoring, auto screen locking, and multi-role access.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
