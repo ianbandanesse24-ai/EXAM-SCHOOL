@@ -19,6 +19,11 @@ const __dirname = path.dirname(__filename);
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "60mb" }));
+  app.use(express.raw({ type: "application/octet-stream", limit: "30mb" }));
+
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, timestamp: new Date().toISOString() });
+  });
 
   // Persistent non-destructive server-side JSON storage for registered schools, policies, users, exams, etc.
   const DATA_DIR = path.join(__dirname, "data");
@@ -272,13 +277,12 @@ async function startServer() {
   // Prioritizes gemini-flash-latest and gemini-3.5-flash which provide generous quotas and high stability,
   // followed by lite and previous stable models.
   const CANDIDATE_GEMINI_MODELS = [
-    "gemini-flash-latest",
     "gemini-3.5-flash",
+    "gemini-flash-latest",
     "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
-    "gemini-4-hydrogen",
   ];
 
   const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -371,7 +375,7 @@ async function startServer() {
     config,
     candidateModels = CANDIDATE_GEMINI_MODELS,
     preferredModel,
-    timeoutMs = 45000,
+    timeoutMs = 90000,
   }: {
     ai: GoogleGenAI;
     contents: any;
@@ -1098,22 +1102,52 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
   // Shared handler for unified upload: .docx, .doc (LibreOffice -> .docx), and .pdf (text or scan)
   const handleParseUploadedQuestions = async (req: express.Request, res: express.Response) => {
     try {
-      const body = req.body || {};
-      const fileBase64 = body.fileBase64 || body.pdfBase64;
-      const fileName = String(body.fileName || "naskah-soal").trim();
-      const subject = String(body.subject || "Umum").trim();
-      const grade = String(body.grade || "XII").trim();
+      const isBinaryUpload = Buffer.isBuffer(req.body);
+      const body = !isBinaryUpload && req.body && typeof req.body === "object" ? req.body : {};
 
-      if (!fileBase64 || typeof fileBase64 !== "string") {
-        return res.status(400).json({
-          success: false,
-          error: "File soal (.docx, .doc, atau .pdf) wajib diunggah dan tidak boleh kosong.",
-        });
+      const decodeHeader = (val: string | string[] | undefined, fallback: string) => {
+        const raw = Array.isArray(val) ? val[0] : val;
+        if (!raw) return fallback;
+        try {
+          return decodeURIComponent(String(raw)).trim() || fallback;
+        } catch {
+          return String(raw).trim() || fallback;
+        }
+      };
+
+      const fileName = isBinaryUpload
+        ? decodeHeader(req.headers["x-file-name"], "naskah-soal")
+        : String(body.fileName || "naskah-soal").trim();
+      const subject = isBinaryUpload
+        ? decodeHeader(req.headers["x-subject"], "Umum")
+        : String(body.subject || "Umum").trim();
+      const grade = isBinaryUpload
+        ? decodeHeader(req.headers["x-grade"], "XII")
+        : String(body.grade || "XII").trim();
+
+      let mimeFromUri = "";
+      let cleanBase64 = "";
+      let fileBuffer: Buffer;
+
+      if (isBinaryUpload) {
+        fileBuffer = req.body as Buffer;
+        cleanBase64 = fileBuffer.length > 0 && fileBuffer.length <= 15 * 1024 * 1024 ? fileBuffer.toString("base64") : "";
+      } else {
+        const fileBase64 = body.fileBase64 || body.pdfBase64;
+        if (!fileBase64 || typeof fileBase64 !== "string") {
+          return res.status(400).json({
+            success: false,
+            error: "File soal (.docx, .doc, atau .pdf) wajib diunggah dan tidak boleh kosong.",
+          });
+        }
+        const extracted = extractBase64Payload(fileBase64);
+        mimeFromUri = extracted.mimeFromUri;
+        cleanBase64 = extracted.base64;
+        fileBuffer = extracted.buffer;
       }
 
-      const { mimeFromUri, base64: cleanBase64, buffer: fileBuffer } = extractBase64Payload(fileBase64);
       const MAX_BYTES = 25 * 1024 * 1024;
-      if (!cleanBase64 || fileBuffer.length === 0) {
+      if (!fileBuffer || fileBuffer.length === 0) {
         return res.status(400).json({
           success: false,
           error: "File yang diunggah kosong atau rusak. Silakan pilih file yang valid.",
@@ -1850,9 +1884,12 @@ Keluarkan hasil sebagai JSON array objek.`;
   }
 
   const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-  app.listen(port, "0.0.0.0", () => {
+  const httpServer = app.listen(port, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${port}`);
   });
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.requestTimeout = 180000;
 }
 
 startServer();

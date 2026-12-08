@@ -34,7 +34,7 @@ interface SchoolAdminViewProps {
   onAddUsersBulk?: (users: User[]) => void;
   onUpdateUser: (u: User) => void;
   exams: Exam[];
-  onApproveExam: (examId: string) => void;
+  onApproveExam: (examId: string, updatedSchedule?: Partial<Exam>) => void;
   onRejectExam: (examId: string) => void;
   onToggleExamTeacherMonitoring: (examId: string, allow: boolean) => void;
   onOpenProctoring?: () => void;
@@ -108,6 +108,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
   // School Anti-Cheat policy settings (synced with persisted settings)
   const [policyForm, setPolicyForm] = useState<SystemSettings>(settings);
+  const [adminSchedules, setAdminSchedules] = useState<Record<string, { durationMinutes: number; startTime: string }>>({});
   React.useEffect(() => {
     setPolicyForm(settings);
   }, [settings]);
@@ -312,41 +313,85 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {pendingExams.map((ex) => (
-                  <div key={ex.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-amber-300 dark:border-amber-800 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
-                        {ex.subject} · {ex.grade} · Guru: {ex.teacherName}
-                      </span>
-                      <span className="text-[10px] font-bold text-amber-600">Menunggu Review</span>
-                    </div>
+                {pendingExams.map((ex) => {
+                  const sched = adminSchedules[ex.id] || {
+                    durationMinutes: ex.durationMinutes || 90,
+                    startTime: ex.startTime ? new Date(ex.startTime).toISOString().slice(0, 16) : new Date().toISOString().slice(0, 16)
+                  };
 
-                    <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
+                  return (
+                    <div key={ex.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-amber-300 dark:border-amber-800 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
+                          {ex.subject} · {ex.grade} · Guru: {ex.teacherName}
+                        </span>
+                        <span className="text-[10px] font-bold text-amber-600">Atur Jadwal & Review</span>
+                      </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-xs text-slate-500">
-                      <div>Durasi: {ex.durationMinutes} Menit</div>
-                      <div>KKM: {ex.passingScore || 75}</div>
-                      <div>Jumlah Soal: {ex.questions.length} Butir</div>
-                      <div>Token: <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{ex.token}</span></div>
-                    </div>
+                      <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
 
-                    <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                      <button
-                        onClick={() => onApproveExam(ex.id)}
-                        className="flex-1 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Setujui & Aktifkan Ujian</span>
-                      </button>
-                      <button
-                        onClick={() => onRejectExam(ex.id)}
-                        className="px-4 py-2 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-bold cursor-pointer"
-                      >
-                        Tolak
-                      </button>
+                      <div className="grid grid-cols-2 gap-2 text-xs text-slate-500">
+                        <div>KKM: {ex.passingScore || 75}</div>
+                        <div>Jumlah Soal: {ex.questions.length} Butir</div>
+                        <div className="col-span-2">Token: <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{ex.token}</span></div>
+                      </div>
+
+                      {/* Admin Schedule Configuration */}
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#152733] border border-slate-200 dark:border-slate-700 space-y-2.5">
+                        <span className="text-xs font-bold text-slate-700 dark:text-slate-200 block">Atur Jadwal Pelaksanaan Ujian:</span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] font-medium text-slate-500 block mb-1">Durasi (Menit)</label>
+                            <input
+                              type="number"
+                              min={10}
+                              max={300}
+                              value={sched.durationMinutes}
+                              onChange={(e) => setAdminSchedules({
+                                ...adminSchedules,
+                                [ex.id]: { ...sched, durationMinutes: parseInt(e.target.value, 10) || 90 }
+                              })}
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#1A2E3B] text-slate-900 dark:text-white font-medium"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-medium text-slate-500 block mb-1">Waktu Mulai Ujian</label>
+                            <input
+                              type="datetime-local"
+                              value={sched.startTime}
+                              onChange={(e) => setAdminSchedules({
+                                ...adminSchedules,
+                                [ex.id]: { ...sched, startTime: e.target.value }
+                              })}
+                              className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-[#1A2E3B] text-slate-900 dark:text-white font-medium"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                        <button
+                          onClick={() => {
+                            const dur = Number(sched.durationMinutes) || 90;
+                            const start = sched.startTime ? new Date(sched.startTime).toISOString() : new Date().toISOString();
+                            const end = new Date(new Date(start).getTime() + dur * 60000).toISOString();
+                            onApproveExam(ex.id, { durationMinutes: dur, startTime: start, endTime: end });
+                          }}
+                          className="flex-1 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Setujui & Aktifkan Ujian</span>
+                        </button>
+                        <button
+                          onClick={() => onRejectExam(ex.id)}
+                          className="px-4 py-2 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          Tolak
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

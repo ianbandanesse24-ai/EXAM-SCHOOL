@@ -767,13 +767,13 @@ export default function App() {
   };
 
   // ===================== SCHOOL ADMIN HANDLERS =====================
-  const handleApproveExam = (examId: string) => {
+  const handleApproveExam = (examId: string, updatedSchedule?: Partial<Exam>) => {
     const targetExam = exams.find((e) => e.id === examId);
-    const approvedExam = targetExam ? { ...targetExam, approvedByAdmin: true, status: 'active' as const } : null;
+    const approvedExam = targetExam ? { ...targetExam, ...(updatedSchedule || {}), approvedByAdmin: true, status: 'active' as const } : null;
     setExams((prev) =>
       prev.map((e) =>
         e.id === examId
-          ? { ...e, approvedByAdmin: true, status: 'active' }
+          ? { ...e, ...(updatedSchedule || {}), approvedByAdmin: true, status: 'active' }
           : e
       )
     );
@@ -788,9 +788,9 @@ export default function App() {
     handleRecordAudit(
       'APPROVE_EXAM',
       targetExam?.title || examId,
-      `Admin Sekolah menyetujui jadwal ujian dan mengaktifkan token pengerjaan.`
+      `Admin Sekolah mengatur jadwal ujian dan menyetujui pengaktifan.`
     );
-    addNotification('Ujian Disetujui', `Ujian "${targetExam?.title || examId}" telah disetujui dan siap dikerjakan siswa.`, 'success');
+    addNotification('Ujian Disetujui', `Ujian "${targetExam?.title || examId}" telah dijadwalkan, disetujui, dan aktif untuk siswa.`, 'success');
   };
 
   const handleRejectExam = (examId: string) => {

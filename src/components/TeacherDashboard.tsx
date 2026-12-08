@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Cpu, Plus, FileText, Sparkles, CheckCircle, AlertCircle, Trash2, Edit3, Shield } from 'lucide-react';
 import { Exam, Question } from '../types';
-import { safeParseResponseJson } from '../utils/safeFetchJson';
+import { safeFetch, safeParseResponseJson } from '../utils/safeFetchJson';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -28,7 +28,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ exams, onAdd
     setErrorMsg('');
     setSuccessMsg('');
     try {
-      const response = await fetch('/api/gemini/generate-questions', {
+      const response = await safeFetch('/api/gemini/generate-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

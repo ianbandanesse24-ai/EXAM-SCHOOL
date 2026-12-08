@@ -100,14 +100,12 @@ const MATH_SYMBOL_SNIPPETS: Array<{ label: string; insert: string; title: string
 
 const distributeWeights100 = <T extends { points: number }>(items: T[]): T[] => {
   if (items.length === 0) return items;
-  const base = Math.floor((100 / items.length) * 100) / 100;
-  let running = 0;
+  const n = items.length;
+  const base = Math.floor(100 / n);
+  let remainder = 100 - base * n;
   return items.map((item, idx) => {
-    if (idx === items.length - 1) {
-      return { ...item, points: round2(100 - running) };
-    }
-    running = round2(running + base);
-    return { ...item, points: base };
+    const p = base + (idx < remainder ? 1 : 0);
+    return { ...item, points: Math.max(1, p) };
   });
 };
 
@@ -121,25 +119,24 @@ const distributeWeightsByDifficulty100 = <
   const sumFactors = factors.reduce((s, f) => s + f, 0);
   if (sumFactors <= 0) return distributeWeights100(items);
 
-  const cents = factors.map((f) => Math.floor((10000 * f) / sumFactors));
-  let remainderCents = 10000 - cents.reduce((s, c) => s + c, 0);
+  const rawPoints = factors.map((f) => Math.floor((100 * f) / sumFactors));
+  let remainder = 100 - rawPoints.reduce((s, c) => s + c, 0);
 
-  // Give remainder cents to hardest questions first so Sulit > Sedang > Mudah strictly holds
   const orderByHardest = items
     .map((_, idx) => ({ idx, factor: factors[idx] }))
     .sort((a, b) => b.factor - a.factor || a.idx - b.idx);
 
   let cursor = 0;
-  while (remainderCents > 0) {
+  while (remainder > 0 && orderByHardest.length > 0) {
     const targetIdx = orderByHardest[cursor % orderByHardest.length].idx;
-    cents[targetIdx] += 1;
-    remainderCents -= 1;
+    rawPoints[targetIdx] += 1;
+    remainder -= 1;
     cursor += 1;
   }
 
   return items.map((item, idx) => ({
     ...item,
-    points: round2(cents[idx] / 100)
+    points: Math.max(1, rawPoints[idx])
   }));
 };
 

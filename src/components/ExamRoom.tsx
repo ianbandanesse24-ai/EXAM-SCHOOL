@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { Exam, ExamAttempt, SystemSettings, ViolationLog } from '../types';
 import { RichContentRenderer, ImageLightbox, ZoomableQuestionImage } from './RichContentRenderer';
-import { safeParseResponseJson } from '../utils/safeFetchJson';
+import { safeFetch, safeParseResponseJson } from '../utils/safeFetchJson';
 
 interface ExamRoomProps {
   exam: Exam;
@@ -174,7 +174,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     if (hasSubmittedRef.current) return;
     setAutosaveStatus('saving');
     try {
-      const res = await fetch(`/api/student/exams/${encodeURIComponent(exam.id)}/autosave`, {
+      const res = await safeFetch(`/api/student/exams/${encodeURIComponent(exam.id)}/autosave`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -313,18 +313,22 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       const latestViolations = violationsRef.current;
 
       const sendSubmit = async () => {
-        const res = await fetch(`/api/student/exams/${encodeURIComponent(exam.id)}/submit`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            studentId,
-            studentName,
-            studentClass,
-            answers: latestAnswers,
-            violations: latestViolations,
-            status,
-          }),
-        });
+        const res = await safeFetch(
+          `/api/student/exams/${encodeURIComponent(exam.id)}/submit`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              studentId,
+              studentName,
+              studentClass,
+              answers: latestAnswers,
+              violations: latestViolations,
+              status,
+            }),
+          },
+          { retries: 1 }
+        );
         const data = await safeParseResponseJson(res);
         if (!res.ok || !data?.success || !data?.attempt) {
           throw new Error(data?.error || 'Server gagal menilai ujian.');

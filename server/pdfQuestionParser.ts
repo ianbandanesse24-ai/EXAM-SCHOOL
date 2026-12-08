@@ -106,27 +106,31 @@ export async function parsePdfQuestionsMultimodal(params: {
       extractedText = "";
     }
 
-    // 2. Render PDF pages to high-res PNGs via pdftoppm for visual OCR & cropping diagrams/fallback boxes
-    const pagePrefix = path.join(tmpDir, "page");
-    await execFileAsync("pdftoppm", ["-png", "-r", "180", pdfPath, pagePrefix], {
-      timeout: 45000,
-    });
+    // 2. Render PDF pages to high-res PNGs via pdftoppm for visual OCR (optional/fallback if pdftoppm is available)
+    let pageFiles: string[] = [];
+    try {
+      const pagePrefix = path.join(tmpDir, "page");
+      await execFileAsync("pdftoppm", ["-png", "-r", "180", pdfPath, pagePrefix], {
+        timeout: 45000,
+      });
 
-    const pageFiles = (await fs.promises.readdir(tmpDir))
-      .filter((f) => /^page-\d+\.png$/i.test(f))
-      .sort((a, b) => {
-        const na = parseInt(a.match(/\d+/)?.[0] || "0", 10);
-        const nb = parseInt(b.match(/\d+/)?.[0] || "0", 10);
-        return na - nb;
-      })
-      .map((f) => path.join(tmpDir, f));
+      pageFiles = (await fs.promises.readdir(tmpDir))
+        .filter((f) => /^page-\d+\.png$/i.test(f))
+        .sort((a, b) => {
+          const na = parseInt(a.match(/\d+/)?.[0] || "0", 10);
+          const nb = parseInt(b.match(/\d+/)?.[0] || "0", 10);
+          return na - nb;
+        })
+        .map((f) => path.join(tmpDir, f));
+    } catch {
+      pageFiles = [];
+    }
 
     const pageCount = pageFiles.length || 1;
     const isScannedPdf = extractedText.replace(/\s+/g, "").length < pageCount * 60;
     const sourceFormat: "pdf_text" | "pdf_scan" = isScannedPdf ? "pdf_scan" : "pdf_text";
 
-    // Build multimodal parts: attach rendered page PNGs (up to first 12 pages per batch or all if <= 12)
-    // Sending page PNGs ensures Vision model knows exact normalized [ymin, xmin, ymax, xmax] per pageNumber!
+    // Build multimodal parts: attach rendered page PNGs if available, otherwise fallback to PDF inlineData
     const parts: any[] = [];
     const maxPagesToSend = Math.min(pageFiles.length, 15);
     for (let i = 0; i < maxPagesToSend; i++) {
@@ -290,7 +294,7 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
       }
 
       const rawPoints = Number(item.points);
-      const points = Number.isFinite(rawPoints) && rawPoints > 0 ? Math.round(rawPoints * 100) / 100 : 0;
+      const points = Number.isFinite(rawPoints) && rawPoints > 0 ? Math.round(rawPoints) : 0;
 
       const pageIdx = Math.max(0, Math.min(pageFiles.length - 1, (Number(item.pageNumber) || 1) - 1));
       const pagePng = pageFiles[pageIdx];

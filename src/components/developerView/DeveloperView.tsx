@@ -36,7 +36,7 @@ import {
   SupabaseSyncStatus,
   SUPABASE_SQL_SCHEMA
 } from '../../services/supabaseSync';
-import { safeParseResponseJson } from '../../utils/safeFetchJson';
+import { safeFetch, safeParseResponseJson } from '../../utils/safeFetchJson';
 
 interface DeveloperViewProps {
   tenants: SchoolTenant[];
@@ -175,7 +175,7 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   const loadContextCachingState = async () => {
     setLoadingCaches(true);
     try {
-      const res = await fetch('/api/gemini/caches');
+      const res = await safeFetch('/api/gemini/caches');
       if (res.ok) {
         const data = await safeParseResponseJson(res);
         if (data.config) {
@@ -200,7 +200,7 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   };
 
   React.useEffect(() => {
-    fetch('/api/secrets/status')
+    safeFetch('/api/secrets/status')
       .then((r) => (r.ok ? safeParseResponseJson(r) : null))
       .then((data) => {
         if (data) setSecretsStatus(data);
@@ -1010,15 +1010,22 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      const next = !contextCacheEnabled;
+                      const prev = contextCacheEnabled;
+                      const next = !prev;
                       setContextCacheEnabled(next);
-                      await fetch('/api/gemini/caches/config', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ enabled: next, defaultTtlSeconds: contextCacheTtl }),
-                      });
-                      onRecordAudit('TOGGLE_CONTEXT_CACHING', 'Gemini Context Cache', `Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
-                      setNotification(`Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      try {
+                        const res = await safeFetch('/api/gemini/caches/config', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ enabled: next, defaultTtlSeconds: contextCacheTtl }),
+                        });
+                        if (!res.ok) throw new Error('Gagal menyimpan konfigurasi cache.');
+                        onRecordAudit('TOGGLE_CONTEXT_CACHING', 'Gemini Context Cache', `Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
+                        setNotification(`Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      } catch (err: any) {
+                        setContextCacheEnabled(prev);
+                        setNotification(err?.message || 'Gagal memperbarui Context Caching.');
+                      }
                       setTimeout(() => setNotification(null), 3000);
                     }}
                     className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
@@ -1038,13 +1045,21 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                   <select
                     value={contextCacheTtl}
                     onChange={async (e) => {
+                      const prevTtl = contextCacheTtl;
                       const ttl = Number(e.target.value);
                       setContextCacheTtl(ttl);
-                      await fetch('/api/gemini/caches/config', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ enabled: contextCacheEnabled, codeExecutionEnabled, defaultTtlSeconds: ttl }),
-                      });
+                      try {
+                        const res = await safeFetch('/api/gemini/caches/config', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ enabled: contextCacheEnabled, codeExecutionEnabled, defaultTtlSeconds: ttl }),
+                        });
+                        if (!res.ok) throw new Error('Gagal memperbarui TTL cache.');
+                      } catch (err: any) {
+                        setContextCacheTtl(prevTtl);
+                        setNotification(err?.message || 'Gagal memperbarui TTL cache.');
+                        setTimeout(() => setNotification(null), 3000);
+                      }
                     }}
                     className="w-full bg-white dark:bg-[#152733] border border-slate-200 dark:border-slate-700 rounded-xl p-2 text-xs"
                   >
@@ -1071,19 +1086,26 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      const next = !codeExecutionEnabled;
+                      const prev = codeExecutionEnabled;
+                      const next = !prev;
                       setCodeExecutionEnabled(next);
-                      await fetch('/api/gemini/caches/config', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          enabled: contextCacheEnabled,
-                          codeExecutionEnabled: next,
-                          defaultTtlSeconds: contextCacheTtl,
-                        }),
-                      });
-                      onRecordAudit('TOGGLE_CODE_EXECUTION', 'Gemini Code Execution', `Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
-                      setNotification(`Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      try {
+                        const res = await safeFetch('/api/gemini/caches/config', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            enabled: contextCacheEnabled,
+                            codeExecutionEnabled: next,
+                            defaultTtlSeconds: contextCacheTtl,
+                          }),
+                        });
+                        if (!res.ok) throw new Error('Gagal memperbarui konfigurasi Code Execution.');
+                        onRecordAudit('TOGGLE_CODE_EXECUTION', 'Gemini Code Execution', `Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
+                        setNotification(`Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      } catch (err: any) {
+                        setCodeExecutionEnabled(prev);
+                        setNotification(err?.message || 'Gagal memperbarui Code Execution.');
+                      }
                       setTimeout(() => setNotification(null), 3000);
                     }}
                     className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
@@ -1112,18 +1134,23 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
               <div className="pt-1">
                 <button
                   onClick={async () => {
-                    await fetch('/api/gemini/caches/config', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        enabled: contextCacheEnabled,
-                        codeExecutionEnabled,
-                        defaultTtlSeconds: contextCacheTtl,
-                        aiRateLimitRpm,
-                      }),
-                    });
-                    onRecordAudit('UPDATE_AI_CONFIG', 'Gemini AI Engine', `Batas RPM ${aiRateLimitRpm}, Context Caching: ${contextCacheEnabled ? 'ON' : 'OFF'}, Code Execution: ${codeExecutionEnabled ? 'ON' : 'OFF'}`);
-                    setNotification('Kebijakan Engine AI, Context Caching & Code Execution berhasil disimpan!');
+                    try {
+                      const res = await safeFetch('/api/gemini/caches/config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          enabled: contextCacheEnabled,
+                          codeExecutionEnabled,
+                          defaultTtlSeconds: contextCacheTtl,
+                          aiRateLimitRpm,
+                        }),
+                      });
+                      if (!res.ok) throw new Error('Gagal menyimpan kebijakan Engine AI.');
+                      onRecordAudit('UPDATE_AI_CONFIG', 'Gemini AI Engine', `Batas RPM ${aiRateLimitRpm}, Context Caching: ${contextCacheEnabled ? 'ON' : 'OFF'}, Code Execution: ${codeExecutionEnabled ? 'ON' : 'OFF'}`);
+                      setNotification('Kebijakan Engine AI, Context Caching & Code Execution berhasil disimpan!');
+                    } catch (err: any) {
+                      setNotification(err?.message || 'Gagal menyimpan kebijakan Engine AI.');
+                    }
                     setTimeout(() => setNotification(null), 3000);
                   }}
                   className="w-full py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer"
@@ -1212,14 +1239,19 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          const res = await fetch('/api/gemini/caches/ttl', {
-                            method: 'PATCH',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ name: cache.name, ttlSeconds: contextCacheTtl }),
-                          });
-                          if (res.ok) {
-                            setNotification(`TTL cache "${cache.displayName}" diperpanjang!`);
-                            loadContextCachingState();
+                          try {
+                            const res = await safeFetch('/api/gemini/caches/ttl', {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ name: cache.name, ttlSeconds: contextCacheTtl }),
+                            });
+                            if (res.ok) {
+                              setNotification(`TTL cache "${cache.displayName}" diperpanjang!`);
+                              loadContextCachingState();
+                            }
+                          } catch (err: any) {
+                            setNotification(err?.message || 'Gagal memperpanjang TTL cache.');
+                            setTimeout(() => setNotification(null), 3000);
                           }
                         }}
                         className="px-2.5 py-1.5 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 rounded-lg text-[11px] font-semibold cursor-pointer"
@@ -1229,14 +1261,19 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          const res = await fetch('/api/gemini/caches', {
-                            method: 'DELETE',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ name: cache.name }),
-                          });
-                          if (res.ok) {
-                            setNotification(`Cache "${cache.displayName}" dihapus.`);
-                            loadContextCachingState();
+                          try {
+                            const res = await safeFetch('/api/gemini/caches', {
+                              method: 'DELETE',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ name: cache.name }),
+                            });
+                            if (res.ok) {
+                              setNotification(`Cache "${cache.displayName}" dihapus.`);
+                              loadContextCachingState();
+                            }
+                          } catch (err: any) {
+                            setNotification(err?.message || 'Gagal menghapus cache.');
+                            setTimeout(() => setNotification(null), 3000);
                           }
                         }}
                         className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"

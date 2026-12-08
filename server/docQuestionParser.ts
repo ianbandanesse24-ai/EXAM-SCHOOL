@@ -936,7 +936,7 @@ function cleanMetadataLines(text: string): {
   // Extract inline Bobot/Skor/Poin
   const weightMatch = cleaned.match(/(?:bobot|skor|poin)\s*[:=]\s*(\d+(?:[.,]\d+)?)/i);
   if (weightMatch) {
-    pointsFound = Math.round(parseFloat(weightMatch[1].replace(",", ".")) * 100) / 100;
+    pointsFound = Math.round(parseFloat(weightMatch[1].replace(",", ".")));
   }
 
   // Extract inline Kunci Jawaban

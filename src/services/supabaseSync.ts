@@ -10,7 +10,7 @@ import {
   SystemSettings,
   ViolationLog
 } from '../types';
-import { safeParseResponseJson } from '../utils/safeFetchJson';
+import { safeFetch, safeParseResponseJson } from '../utils/safeFetchJson';
 
 export interface SupabaseConfig {
   url: string;
@@ -290,7 +290,13 @@ export function clearSupabaseConfig() {
   }
 }
 
-const normalizeBaseUrl = (url: string) => url.trim().replace(/\/+$/, '');
+const normalizeBaseUrl = (url: string) => {
+  let clean = url.trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
+  if (clean && !/^https?:\/\//i.test(clean)) {
+    clean = `https://${clean}`;
+  }
+  return clean;
+};
 
 const buildHeaders = (anonKey: string, extra?: Record<string, string>) => ({
   apikey: anonKey.trim(),
@@ -309,10 +315,19 @@ async function supabaseFetch(
     throw new Error('URL Project dan Anon Key Supabase belum diisi.');
   }
 
-  const res = await fetch(`${baseUrl}/rest/v1/${path}`, {
-    ...init,
-    headers: buildHeaders(config.anonKey, (init?.headers as Record<string, string>) || {})
-  });
+  const res = await safeFetch(
+    `${baseUrl}/rest/v1/${path}`,
+    {
+      ...init,
+      headers: buildHeaders(config.anonKey, (init?.headers as Record<string, string>) || {})
+    },
+    {
+      retries: 1,
+      retryDelayMs: 650,
+      networkErrorMessage:
+        'Gagal menghubungi server Supabase (koneksi jaringan/CORS terputus atau URL Project tidak valid). Periksa URL Project & jaringan internet Anda.'
+    }
+  );
 
   if (!res.ok) {
     let errDetail = `${res.status} ${res.statusText}`;
@@ -664,39 +679,58 @@ export async function upsertSupabaseRows(
   rows: Record<string, any>[]
 ): Promise<void> {
   if (!rows.length) return;
-  try {
-    await supabaseFetch(config, `${table}?on_conflict=id`, {
-      method: 'POST',
-      headers: {
-        Prefer: 'resolution=merge-duplicates,return=minimal'
-      },
-      body: JSON.stringify(rows)
-    });
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (/Could not find the '(subject|allow_teacher_monitoring|rich_html|option_images|option_rich_html|needs_review|review_reasons|cropped_area_image_url)' column/i.test(msg)) {
-      const sanitizedRows = rows.map((row) => {
-        const copy = { ...row };
-        delete copy.subject;
-        delete copy.allow_teacher_monitoring;
-        delete copy.rich_html;
-        delete copy.option_images;
-        delete copy.option_rich_html;
-        delete copy.needs_review;
-        delete copy.review_reasons;
-        delete copy.cropped_area_image_url;
-        return copy;
-      });
+  // Batch large datasets (e.g. questions/exams with embedded images) into <= 10 rows / <= 1.5MB chunks
+  const chunks: Record<string, any>[][] = [];
+  let currentChunk: Record<string, any>[] = [];
+  let currentBytes = 0;
+
+  for (const row of rows) {
+    const rowSize = JSON.stringify(row).length;
+    if (currentChunk.length >= 10 || (currentChunk.length > 0 && currentBytes + rowSize > 1_500_000)) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 0;
+    }
+    currentChunk.push(row);
+    currentBytes += rowSize;
+  }
+  if (currentChunk.length > 0) chunks.push(currentChunk);
+
+  for (const chunk of chunks) {
+    try {
       await supabaseFetch(config, `${table}?on_conflict=id`, {
         method: 'POST',
         headers: {
           Prefer: 'resolution=merge-duplicates,return=minimal'
         },
-        body: JSON.stringify(sanitizedRows)
+        body: JSON.stringify(chunk)
       });
-      return;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (/Could not find the '(subject|allow_teacher_monitoring|rich_html|option_images|option_rich_html|needs_review|review_reasons|cropped_area_image_url)' column/i.test(msg)) {
+        const sanitizedRows = chunk.map((row) => {
+          const copy = { ...row };
+          delete copy.subject;
+          delete copy.allow_teacher_monitoring;
+          delete copy.rich_html;
+          delete copy.option_images;
+          delete copy.option_rich_html;
+          delete copy.needs_review;
+          delete copy.review_reasons;
+          delete copy.cropped_area_image_url;
+          return copy;
+        });
+        await supabaseFetch(config, `${table}?on_conflict=id`, {
+          method: 'POST',
+          headers: {
+            Prefer: 'resolution=merge-duplicates,return=minimal'
+          },
+          body: JSON.stringify(sanitizedRows)
+        });
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
