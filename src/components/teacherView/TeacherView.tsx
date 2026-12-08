@@ -17,7 +17,13 @@ import {
   Image as ImageIcon,
   Wand2,
   Upload,
-  Search
+  Search,
+  Database,
+  Terminal,
+  Download,
+  Eye,
+  Scale,
+  AlertCircle
 } from 'lucide-react';
 import {
   Question,
@@ -28,6 +34,12 @@ import {
   CognitiveLevel,
   QuestionType
 } from '../../types';
+import { safeParseResponseJson } from '../../utils/safeFetchJson';
+import {
+  RichContentRenderer,
+  ImageLightbox,
+  ZoomableQuestionImage
+} from '../RichContentRenderer';
 
 interface TeacherViewProps {
   currentUser: User;
@@ -46,14 +58,135 @@ interface TeacherViewProps {
 interface PdfDraftQuestion extends Question {
   needsIllustration?: boolean;
   illustrationHint?: string;
+  previewMode?: 'split' | 'preview' | 'edit';
 }
+
+const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
+
+const DIFFICULTY_WEIGHT_FACTORS: Record<'Mudah' | 'Sedang' | 'Sulit', number> = {
+  Mudah: 1,
+  Sedang: 2,
+  Sulit: 3
+};
+
+const DIFFICULTY_BADGE_CLASSES: Record<'Mudah' | 'Sedang' | 'Sulit', string> = {
+  Mudah: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700',
+  Sedang: 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700',
+  Sulit: 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700'
+};
+
+const MATH_SYMBOL_SNIPPETS: Array<{ label: string; insert: string; title: string }> = [
+  { label: 'x²', insert: '$x^2$', title: 'Pangkat kuadrat' },
+  { label: 'xⁿ', insert: '$x^{n}$', title: 'Bilangan berpangkat umum' },
+  { label: '10⁻⁵', insert: '$10^{-5}$', title: 'Pangkat negatif' },
+  { label: 'xₙ', insert: '$x_{n}$', title: 'Indeks / subskrip' },
+  { label: '√', insert: '$\\sqrt{x}$', title: 'Akar kuadrat' },
+  { label: 'ⁿ√', insert: '$\\sqrt[3]{x}$', title: 'Akar pangkat n' },
+  { label: 'a/b', insert: '$\\frac{a}{b}$', title: 'Pecahan' },
+  { label: '×', insert: '×', title: 'Kali' },
+  { label: '÷', insert: '÷', title: 'Bagi' },
+  { label: '±', insert: '±', title: 'Plus-minus' },
+  { label: '≤', insert: '≤', title: 'Kurang dari sama dengan' },
+  { label: '≥', insert: '≥', title: 'Lebih dari sama dengan' },
+  { label: '≠', insert: '≠', title: 'Tidak sama dengan' },
+  { label: '≈', insert: '≈', title: 'Kira-kira sama dengan' },
+  { label: '°', insert: '°', title: 'Derajat' },
+  { label: 'π', insert: 'π', title: 'Pi' },
+  { label: 'θ', insert: 'θ', title: 'Teta' },
+  { label: 'α', insert: 'α', title: 'Alfa' },
+  { label: 'Δ', insert: 'Δ', title: 'Delta' },
+  { label: 'H₂O', insert: '$\\ce{H2O}$', title: 'Rumus kimia (mhchem)' }
+];
+
+const distributeWeights100 = <T extends { points: number }>(items: T[]): T[] => {
+  if (items.length === 0) return items;
+  const base = Math.floor((100 / items.length) * 100) / 100;
+  let running = 0;
+  return items.map((item, idx) => {
+    if (idx === items.length - 1) {
+      return { ...item, points: round2(100 - running) };
+    }
+    running = round2(running + base);
+    return { ...item, points: base };
+  });
+};
+
+const distributeWeightsByDifficulty100 = <
+  T extends { points: number; difficulty?: 'Mudah' | 'Sedang' | 'Sulit' }
+>(
+  items: T[]
+): T[] => {
+  if (items.length === 0) return items;
+  const factors = items.map((it) => DIFFICULTY_WEIGHT_FACTORS[it.difficulty || 'Sedang'] || 2);
+  const sumFactors = factors.reduce((s, f) => s + f, 0);
+  if (sumFactors <= 0) return distributeWeights100(items);
+
+  const cents = factors.map((f) => Math.floor((10000 * f) / sumFactors));
+  let remainderCents = 10000 - cents.reduce((s, c) => s + c, 0);
+
+  // Give remainder cents to hardest questions first so Sulit > Sedang > Mudah strictly holds
+  const orderByHardest = items
+    .map((_, idx) => ({ idx, factor: factors[idx] }))
+    .sort((a, b) => b.factor - a.factor || a.idx - b.idx);
+
+  let cursor = 0;
+  while (remainderCents > 0) {
+    const targetIdx = orderByHardest[cursor % orderByHardest.length].idx;
+    cents[targetIdx] += 1;
+    remainderCents -= 1;
+    cursor += 1;
+  }
+
+  return items.map((item, idx) => ({
+    ...item,
+    points: round2(cents[idx] / 100)
+  }));
+};
+
+const getDraftIssues = (q: Question): string[] => {
+  const issues: string[] = [];
+  const text = (q.question || '').trim();
+  if (!text && !q.croppedAreaImageUrl && !q.imageUrl) {
+    issues.push('Teks soal kosong');
+  }
+  if (q.croppedAreaImageUrl) {
+    issues.push('Perlu diperiksa: area soal dipotong otomatis dari scan/PDF');
+  }
+  if (q.type === 'multiple_choice') {
+    const opts = Array.isArray(q.options) ? q.options : [];
+    const optImgs = Array.isArray(q.optionImages) ? q.optionImages : [];
+    const validOptCount = opts.filter((o, i) => (o && o.trim().length > 0) || Boolean(optImgs[i])).length;
+    if (validOptCount < 5) {
+      issues.push(`Pilihan kurang dari 5 opsi (${validOptCount}/5)`);
+    }
+    const key = (q.correctAnswer || '').trim();
+    if (!key) {
+      issues.push('Kunci jawaban kosong');
+    } else if (!opts.some((o) => o.trim().toLowerCase() === key.toLowerCase())) {
+      issues.push('Kunci jawaban ganda atau tidak cocok dengan opsi');
+    }
+  } else if (q.type === 'true_false') {
+    const key = (q.correctAnswer || '').trim().toLowerCase();
+    if (key !== 'benar' && key !== 'salah') {
+      issues.push('Kunci Benar/Salah belum dipilih');
+    }
+  } else {
+    if (!(q.correctAnswer || '').trim()) {
+      issues.push('Kunci jawaban / rubrik kosong');
+    }
+  }
+  if (!Number.isFinite(Number(q.points)) || Number(q.points) <= 0) {
+    issues.push('Bobot kosong / <= 0');
+  }
+  return issues;
+};
 
 const QUESTION_TYPE_LABELS: Record<QuestionType, string> = {
   multiple_choice: 'Pilihan Ganda',
-  essay: 'Uraian / Esai',
-  true_false: 'Benar / Salah',
+  matching: 'Menjodohkan',
   fill_blank: 'Isian Singkat',
-  matching: 'Menjodohkan'
+  essay: 'Uraian / Esai',
+  true_false: 'Benar / Salah'
 };
 
 export const TeacherView: React.FC<TeacherViewProps> = ({
@@ -70,17 +203,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   activeTabKey
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'bank' | 'pdf_import' | 'manual' | 'ai_gen' | 'exams' | 'remedial'
-  >('bank');
+    'pdf_import' | 'manual' | 'exams' | 'remedial'
+  >('pdf_import');
 
   React.useEffect(() => {
-    if (activeTabKey === 'teacher_bank') setActiveTab('bank');
-    else if (activeTabKey === 'teacher_pdf_import') setActiveTab('pdf_import');
+    if (activeTabKey === 'teacher_pdf_import') setActiveTab('pdf_import');
     else if (activeTabKey === 'teacher_manual') setActiveTab('manual');
-    else if (activeTabKey === 'teacher_ai_gen') setActiveTab('ai_gen');
     else if (activeTabKey === 'teacher_exams') setActiveTab('exams');
     else if (activeTabKey === 'teacher_remedial') setActiveTab('remedial');
-    else if (activeTabKey === 'dashboard') setActiveTab('bank');
+    else if (activeTabKey === 'dashboard') setActiveTab('pdf_import');
   }, [activeTabKey]);
 
   const [notification, setNotification] = useState<{
@@ -109,7 +240,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [mType, setMType] = useState<QuestionType>('multiple_choice');
   const [mPoints, setMPoints] = useState<number>(10);
   const [mQuestionText, setMQuestionText] = useState('');
-  const [mOptions, setMOptions] = useState<string[]>(['', '', '', '']);
+  const [mOptions, setMOptions] = useState<string[]>(['', '', '', '', '']);
   const [mCorrectAnswer, setMCorrectAnswer] = useState('');
   const [mExplanation, setMExplanation] = useState('');
   const [mImageUrl, setMImageUrl] = useState<string>('');
@@ -117,7 +248,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [mImageUrlInput, setMImageUrlInput] = useState<string>('');
   const [mGeneratingImage, setMGeneratingImage] = useState(false);
 
-  // PDF Upload & Extraction States
+  // File Upload & Extraction States (.docx, .doc, .pdf)
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [pdfSubject, setPdfSubject] = useState('Matematika Peminatan');
@@ -125,6 +256,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [isParsingPdf, setIsParsingPdf] = useState(false);
   const [pdfDrafts, setPdfDrafts] = useState<PdfDraftQuestion[]>([]);
   const [generatingImageId, setGeneratingImageId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; caption?: string } | null>(null);
+  const [uploadSourceMeta, setUploadSourceMeta] = useState<{ format?: string; detail?: string } | null>(null);
 
   // AI Generator Form
   const [subject, setSubject] = useState('Matematika Peminatan');
@@ -137,6 +270,67 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [aiDefaultPoints, setAiDefaultPoints] = useState(15);
   const [isGenerating, setIsGenerating] = useState(false);
   const [unapprovedAiQuestions, setUnapprovedAiQuestions] = useState<Question[]>([]);
+
+  // Gemini Context Caching & Code Execution states
+  const [contextCacheEnabled, setContextCacheEnabled] = useState(true);
+  const [codeExecutionEnabled, setCodeExecutionEnabled] = useState(true);
+  const [useCodeExecution, setUseCodeExecution] = useState(true);
+  const [codeExecutionTrace, setCodeExecutionTrace] = useState<{
+    executableCodes: Array<{ language: string; code: string }>;
+    executionResults: Array<{ outcome: string; output: string }>;
+  } | null>(null);
+  const [verifyingQuestionId, setVerifyingQuestionId] = useState<string | null>(null);
+  const [questionVerifications, setQuestionVerifications] = useState<
+    Record<
+      string,
+      {
+        answer: string;
+        executableCodes: Array<{ language: string; code: string }>;
+        executionResults: Array<{ outcome: string; output: string }>;
+      }
+    >
+  >({});
+  const [activeCaches, setActiveCaches] = useState<Array<{
+    name: string;
+    displayName: string;
+    totalTokenCount: number;
+    expireTime: string | null;
+  }>>([]);
+  const [selectedCacheName, setSelectedCacheName] = useState<string>('');
+  const [lastPdfCacheInfo, setLastPdfCacheInfo] = useState<{
+    cached: boolean;
+    name?: string;
+    displayName?: string;
+    totalTokenCount?: number;
+    expireTime?: string | null;
+    reason?: string;
+  } | null>(null);
+  const [cacheRefTitle, setCacheRefTitle] = useState('');
+  const [cacheRefText, setCacheRefText] = useState('');
+  const [isCreatingCache, setIsCreatingCache] = useState(false);
+  const cacheFileInputRef = useRef<HTMLInputElement>(null);
+
+  const loadActiveCaches = async () => {
+    try {
+      const res = await fetch('/api/gemini/caches');
+      if (res.ok) {
+        const data = await safeParseResponseJson(res);
+        if (data.config) {
+          setContextCacheEnabled(Boolean(data.config.enabled));
+          if (typeof data.config.codeExecutionEnabled === 'boolean') {
+            setCodeExecutionEnabled(Boolean(data.config.codeExecutionEnabled));
+          }
+        }
+        if (Array.isArray(data.caches)) setActiveCaches(data.caches);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  React.useEffect(() => {
+    loadActiveCaches();
+  }, []);
 
   // Create Exam Form
   const [showCreateExamModal, setShowCreateExamModal] = useState(false);
@@ -172,38 +366,61 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  // Shared helper: Request automatic educational diagram/image from backend
+  // Shared helper: Request automatic matplotlib chart (via Python Code Execution) or educational diagram from backend
   const requestAutoQuestionImage = async (params: {
     questionText: string;
+    options?: string[];
+    correctAnswer?: string;
+    explanation?: string;
     subject?: string;
     topic?: string;
     hint?: string;
-  }): Promise<{ imageUrl: string; caption: string } | null> => {
+    useMatplotlib?: boolean;
+  }): Promise<{ imageUrl: string; caption: string; method?: string; pythonCode?: string } | null> => {
     if (!params.questionText.trim()) {
-      showToast('error', 'Isi teks soal terlebih dahulu agar AI dapat membuat gambar yang sesuai soal.');
+      showToast('error', 'Isi teks soal terlebih dahulu agar AI dapat membuat grafik/gambar yang sesuai soal.');
       return null;
     }
     const response = await fetch('/api/gemini/generate-question-image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params)
+      body: JSON.stringify({
+        ...params,
+        useMatplotlib: params.useMatplotlib ?? true,
+        cachedContentName: selectedCacheName || undefined
+      })
     });
-    const data = await response.json();
+    const data = await safeParseResponseJson(response);
     if (!response.ok || !data.success || !data.imageUrl) {
-      throw new Error(data.error || 'Gagal membuat gambar otomatis untuk soal.');
+      throw new Error(data.error || 'Gagal membuat grafik/gambar otomatis untuk soal.');
     }
-    return { imageUrl: data.imageUrl, caption: data.caption || '' };
+    return {
+      imageUrl: data.imageUrl,
+      caption: data.caption || '',
+      method: data.method,
+      pythonCode: data.pythonCode
+    };
   };
 
-  // ===================== PDF PARSER HANDLERS =====================
+  // ===================== FILE UPLOAD (.DOCX / .DOC / .PDF) PARSER HANDLERS =====================
   const handleSelectPdfFile = (file: File | null) => {
     if (!file) return;
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      showToast('error', 'Hanya file PDF (.pdf) yang dapat diunggah pada menu import PDF.');
+    const lowerName = file.name.toLowerCase();
+    const isAllowedExt = lowerName.endsWith('.pdf') || lowerName.endsWith('.docx') || lowerName.endsWith('.doc');
+    const isAllowedMime =
+      file.type === 'application/pdf' ||
+      file.type === 'application/msword' ||
+      file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    if (!isAllowedExt && !isAllowedMime) {
+      showToast('error', 'Format file tidak didukung. Unggah file Word (.docx, .doc) atau PDF (.pdf).');
       return;
     }
-    if (file.size > 18 * 1024 * 1024) {
-      showToast('error', 'Ukuran file PDF maksimal 18 MB.');
+    if (file.size === 0) {
+      showToast('error', 'File yang dipilih kosong (0 byte).');
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      showToast('error', 'Ukuran file maksimal adalah 25 MB.');
       return;
     }
     setPdfFile(file);
@@ -212,43 +429,67 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const handleParsePdf = async () => {
     if (!pdfFile) {
-      showToast('error', 'Pilih file soal PDF terlebih dahulu.');
+      showToast('error', 'Pilih file soal (.docx, .doc, atau .pdf) terlebih dahulu.');
       return;
     }
     setIsParsingPdf(true);
     setNotification(null);
+    setUploadSourceMeta(null);
     try {
-      const base64Pdf = await new Promise<string>((resolve, reject) => {
+      const base64File = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Gagal membaca file PDF dari perangkat.'));
+        reader.onerror = () => reject(new Error('Gagal membaca file soal dari perangkat.'));
         reader.readAsDataURL(pdfFile);
       });
 
-      const response = await fetch('/api/gemini/parse-pdf-questions', {
+      const response = await fetch('/api/gemini/parse-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          pdfBase64: base64Pdf,
+          fileBase64: base64File,
           fileName: pdfFile.name,
           subject: pdfSubject,
           grade: pdfGrade
         })
       });
 
-      const data = await response.json();
+      const data = await safeParseResponseJson(response);
       if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Gagal membaca naskah soal PDF.');
+        throw new Error(data.error || 'Gagal membaca naskah soal dari file.');
       }
 
-      const extracted: PdfDraftQuestion[] = data.questions || [];
+      const extracted: PdfDraftQuestion[] = (data.questions || []).map((q: Question) => ({
+        ...q,
+        points: round2(Number(q.points) || 0),
+        previewMode: 'split'
+      }));
       setPdfDrafts(extracted);
+
+      const fmtLabel =
+        data.sourceFormat === 'doc'
+          ? 'Word .doc (dikonversi via LibreOffice)'
+          : data.sourceFormat === 'docx'
+          ? 'Word .docx (OOXML + OMML)'
+          : data.sourceFormat === 'pdf_scan'
+          ? 'PDF Scan (OCR Vision + Crop)'
+          : 'PDF Teks';
+      const detailParts: string[] = [];
+      if (data.extractedImagesCount > 0) detailParts.push(`${data.extractedImagesCount} gambar/persamaan diekstrak`);
+      if (data.croppedRegionsCount > 0) detailParts.push(`${data.croppedRegionsCount} area gambar dipotong`);
+      setUploadSourceMeta({ format: fmtLabel, detail: detailParts.join(' · ') });
+
+      const issuesCount = extracted.filter((d) => getDraftIssues(d).length > 0).length;
       showToast(
-        'success',
-        `Berhasil membaca ${extracted.length} butir soal beserta kunci jawaban dan bobot poin dari "${pdfFile.name}".`
+        issuesCount > 0 ? 'info' : 'success',
+        `Berhasil membaca ${extracted.length} butir soal dari "${pdfFile.name}" (${fmtLabel}). ${
+          issuesCount > 0
+            ? `${issuesCount} soal ditandai perlu diperiksa pada pratinjau sebelum disimpan.`
+            : 'Periksa pratinjau tampilan siswa lalu setujui.'
+        }`
       );
     } catch (err: any) {
-      showToast('error', err.message || 'Terjadi kesalahan saat mengekstrak file PDF.');
+      showToast('error', err.message || 'Terjadi kesalahan saat mengekstrak file soal.');
     } finally {
       setIsParsingPdf(false);
     }
@@ -256,6 +497,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const updatePdfDraft = (id: string, patch: Partial<PdfDraftQuestion>) => {
     setPdfDrafts((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)));
+  };
+
+  const handleEqualizeDraftWeights = () => {
+    if (pdfDrafts.length === 0) return;
+    setPdfDrafts((prev) => distributeWeights100(prev));
+    showToast('success', `Bobot ${pdfDrafts.length} soal dibagi rata sehingga total tepat 100.00.`);
+  };
+
+  const handleDistributeDraftWeightsByDifficulty = () => {
+    if (pdfDrafts.length === 0) return;
+    setPdfDrafts((prev) => distributeWeightsByDifficulty100(prev));
+    showToast(
+      'success',
+      `Bobot ${pdfDrafts.length} soal diatur otomatis menurut tingkat kesulitan (Sulit > Sedang > Mudah) dengan total tepat 100.00.`
+    );
   };
 
   const handleGenerateImageForDraft = async (
@@ -266,53 +522,138 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     try {
       const res = await requestAutoQuestionImage({
         questionText: draft.question,
+        options: draft.options,
+        correctAnswer: draft.correctAnswer,
+        explanation: draft.explanation,
         subject: draft.subject || subject,
         topic: draft.topic || topic,
-        hint: draft.illustrationHint
+        hint: draft.illustrationHint,
+        useMatplotlib: true
       });
       if (res) {
         if (isPdfList) {
-          updatePdfDraft(draft.id, { imageUrl: res.imageUrl, imageCaption: res.caption });
+          updatePdfDraft(draft.id, {
+            imageUrl: res.imageUrl,
+            imageCaption: res.caption,
+            chartPythonCode: res.pythonCode
+          });
         } else {
           setUnapprovedAiQuestions((prev) =>
             prev.map((q) =>
-              q.id === draft.id ? { ...q, imageUrl: res.imageUrl, imageCaption: res.caption } : q
+              q.id === draft.id
+                ? {
+                    ...q,
+                    imageUrl: res.imageUrl,
+                    imageCaption: res.caption,
+                    chartPythonCode: res.pythonCode
+                  }
+                : q
             )
           );
         }
-        showToast('success', 'Gambar ilustrasi otomatis berhasil dibuat mengikuti isi soal.');
+        showToast(
+          'success',
+          res.method === 'matplotlib_code_execution'
+            ? 'Grafik Python (matplotlib) berhasil dibuat sesuai soal & kunci jawaban tanpa membocorkan jawaban.'
+            : 'Gambar ilustrasi otomatis berhasil dibuat mengikuti isi soal.'
+        );
       }
     } catch (err: any) {
-      showToast('error', err.message || 'Gagal membuat gambar otomatis.');
+      showToast('error', err.message || 'Gagal membuat grafik/gambar otomatis.');
     } finally {
       setGeneratingImageId(null);
     }
   };
 
+  const handleGenerateMissingPdfCharts = async () => {
+    const targets = pdfDrafts.filter((d) => d.needsIllustration && !d.imageUrl);
+    if (targets.length === 0) return;
+    let built = 0;
+    for (const draft of targets) {
+      setGeneratingImageId(draft.id);
+      try {
+        const res = await requestAutoQuestionImage({
+          questionText: draft.question,
+          options: draft.options,
+          correctAnswer: draft.correctAnswer,
+          explanation: draft.explanation,
+          subject: draft.subject || pdfSubject,
+          topic: draft.topic || pdfSubject,
+          hint: draft.illustrationHint,
+          useMatplotlib: true
+        });
+        if (res) {
+          updatePdfDraft(draft.id, {
+            imageUrl: res.imageUrl,
+            imageCaption: res.caption,
+            chartPythonCode: res.pythonCode
+          });
+          built += 1;
+        }
+      } catch (err: any) {
+        showToast('error', `Gagal membuat grafik untuk salah satu soal: ${err.message}`);
+        break;
+      }
+    }
+    setGeneratingImageId(null);
+    if (built > 0) {
+      showToast('success', `${built} grafik soal berhasil dibuat otomatis dengan Python (matplotlib)!`);
+    }
+  };
+
   const handleApprovePdfDraft = (draft: PdfDraftQuestion) => {
-    const { needsIllustration: _ni, illustrationHint: _ih, ...cleanQuestion } = draft;
+    const issues = getDraftIssues(draft);
+    if (issues.length > 0) {
+      showToast('error', `Soal #${draft.number || ''} belum memenuhi syarat: ${issues.join('; ')}`);
+      return;
+    }
+    const { needsIllustration: _ni, illustrationHint: _ih, previewMode: _pm, ...cleanQuestion } = draft;
     onAddQuestion({
       ...cleanQuestion,
-      points: Math.max(1, Number(cleanQuestion.points) || 10),
+      points: round2(Number(cleanQuestion.points) || 0),
+      needsReview: false,
+      reviewReasons: [],
       approvedByTeacher: true
     });
     setPdfDrafts((prev) => prev.filter((item) => item.id !== draft.id));
-    showToast('success', 'Soal PDF beserta kunci jawaban, bobot poin, dan gambar masuk ke Bank Soal!');
+    showToast('success', 'Soal terverifikasi berhasil disetujui & disimpan!');
   };
 
   const handleApproveAllPdfDrafts = () => {
     if (pdfDrafts.length === 0) return;
+    const totalW = round2(pdfDrafts.reduce((s, d) => s + (Number(d.points) || 0), 0));
+    if (Math.abs(totalW - 100) > 0.001) {
+      showToast(
+        'error',
+        `Total bobot seluruh soal saat ini ${totalW.toFixed(2)} — wajib tepat 100.00 sebelum disetujui! Klik tombol "Bagi Rata" atau sesuaikan bobot tiap soal.`
+      );
+      return;
+    }
+    const invalidDrafts = pdfDrafts
+      .map((d, idx) => ({ num: d.number || idx + 1, issues: getDraftIssues(d) }))
+      .filter((x) => x.issues.length > 0);
+    if (invalidDrafts.length > 0) {
+      const first = invalidDrafts[0];
+      showToast(
+        'error',
+        `Masih ada ${invalidDrafts.length} soal bermasalah (misal Soal #${first.num}: ${first.issues.join(', ')}). Perbaiki dahulu pada pratinjau.`
+      );
+      return;
+    }
+
     pdfDrafts.forEach((draft) => {
-      const { needsIllustration: _ni, illustrationHint: _ih, ...cleanQuestion } = draft;
+      const { needsIllustration: _ni, illustrationHint: _ih, previewMode: _pm, ...cleanQuestion } = draft;
       onAddQuestion({
         ...cleanQuestion,
-        points: Math.max(1, Number(cleanQuestion.points) || 10),
+        points: round2(Number(cleanQuestion.points) || 0),
+        needsReview: false,
+        reviewReasons: [],
         approvedByTeacher: true
       });
     });
     const total = pdfDrafts.length;
     setPdfDrafts([]);
-    showToast('success', `${total} soal dari file PDF berhasil dimasukkan semua ke Bank Soal!`);
+    showToast('success', `${total} soal terverifikasi (total bobot 100.00) berhasil disimpan setelah persetujuan guru!`);
   };
 
   // ===================== MANUAL QUESTION HANDLERS =====================
@@ -321,13 +662,22 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     try {
       const res = await requestAutoQuestionImage({
         questionText: mQuestionText,
+        options: mType === 'multiple_choice' ? mOptions.filter(Boolean) : undefined,
+        correctAnswer: mCorrectAnswer || undefined,
+        explanation: mExplanation || undefined,
         subject: mSubject,
-        topic: mTopic
+        topic: mTopic,
+        useMatplotlib: true
       });
       if (res) {
         setMImageUrl(res.imageUrl);
         setMImageCaption(res.caption);
-        showToast('success', 'Gambar diagram otomatis berhasil dibuat sesuai teks soal manual.');
+        showToast(
+          'success',
+          res.method === 'matplotlib_code_execution'
+            ? 'Grafik Python (matplotlib) berhasil dibuat sesuai soal & kunci jawaban.'
+            : 'Gambar diagram otomatis berhasil dibuat sesuai teks soal manual.'
+        );
       }
     } catch (err: any) {
       showToast('error', err.message || 'Gagal membuat gambar otomatis.');
@@ -348,17 +698,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
     if (mType === 'multiple_choice') {
       finalOptions = mOptions.map((o) => o.trim()).filter(Boolean);
-      if (finalOptions.length < 2) {
-        showToast('error', 'Pilihan ganda minimal harus memiliki 2 opsi jawaban.');
+      if (finalOptions.length < 5) {
+        showToast('error', 'Pilihan ganda sebaiknya memiliki 5 opsi jawaban A–E.');
         return;
       }
       if (!finalAnswer || !finalOptions.includes(finalAnswer)) {
-        finalAnswer = finalOptions[0];
+        showToast('error', 'Pilih salah satu opsi A–E sebagai Kunci Jawaban terlebih dahulu.');
+        return;
       }
     } else if (mType === 'true_false') {
       finalOptions = ['Benar', 'Salah'];
       if (finalAnswer !== 'Benar' && finalAnswer !== 'Salah') {
-        finalAnswer = 'Benar';
+        showToast('error', 'Pilih kunci jawaban Benar atau Salah terlebih dahulu.');
+        return;
       }
     } else if (!finalAnswer) {
       showToast('error', 'Kunci jawaban atau pedoman penskoran wajib diisi.');
@@ -372,7 +724,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       options: finalOptions,
       correctAnswer: finalAnswer,
       explanation: mExplanation.trim() || `Kunci jawaban: ${finalAnswer}`,
-      points: Math.max(1, Number(mPoints) || 10),
+      points: Math.max(0.01, round2(Number(mPoints) || 10)),
       subject: mSubject.trim() || 'Umum',
       topic: mTopic.trim() || 'Materi Umum',
       grade: mGrade,
@@ -380,20 +732,21 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       difficulty: mDifficulty,
       approvedByTeacher: true,
       imageUrl: mImageUrl || undefined,
-      imageCaption: mImageUrl ? mImageCaption.trim() || undefined : undefined
+      imageCaption: mImageUrl ? mImageCaption.trim() || undefined : undefined,
+      sourceFormat: 'manual'
     };
 
     onAddQuestion(newQ);
     // Reset form text & image
     setMQuestionText('');
-    setMOptions(['', '', '', '']);
+    setMOptions(['', '', '', '', '']);
     setMCorrectAnswer('');
     setMExplanation('');
     setMImageUrl('');
     setMImageCaption('');
     setMImageUrlInput('');
-    showToast('success', `Soal manual (${newQ.points} poin) berhasil disimpan ke Bank Soal!`);
-    setActiveTab('bank');
+    showToast('success', `Soal manual (${newQ.points} poin) berhasil disimpan!`);
+    setActiveTab('pdf_import');
   };
 
   // ===================== BANK SOAL EDIT HANDLERS =====================
@@ -403,18 +756,23 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     try {
       const res = await requestAutoQuestionImage({
         questionText: editingQuestion.question,
+        options: editingQuestion.options,
+        correctAnswer: editingQuestion.correctAnswer,
+        explanation: editingQuestion.explanation,
         subject: editingQuestion.subject,
-        topic: editingQuestion.topic
+        topic: editingQuestion.topic,
+        useMatplotlib: true
       });
       if (res) {
         setEditingQuestion({
           ...editingQuestion,
           imageUrl: res.imageUrl,
-          imageCaption: res.caption
+          imageCaption: res.caption,
+          chartPythonCode: res.pythonCode
         });
       }
     } catch (err: any) {
-      showToast('error', err.message || 'Gagal membuat gambar otomatis.');
+      showToast('error', err.message || 'Gagal membuat grafik/gambar otomatis.');
     } finally {
       setEditGeneratingImg(false);
     }
@@ -423,18 +781,74 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const handleSaveEditedQuestion = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingQuestion) return;
+    const cleanedRich =
+      editingQuestion.richHtml && /<table|<img/i.test(editingQuestion.richHtml)
+        ? editingQuestion.richHtml
+        : undefined;
     onUpdateQuestion({
       ...editingQuestion,
-      points: Math.max(1, Number(editingQuestion.points) || 10)
+      richHtml: cleanedRich,
+      points: Math.max(0, round2(Number(editingQuestion.points) || 0))
     });
     setEditingQuestion(null);
-    showToast('success', 'Perubahan soal, bobot poin, dan gambar berhasil disimpan!');
+    showToast('success', 'Perubahan soal, tingkat kesulitan, bobot poin, & kunci jawaban berhasil disimpan!');
   };
 
-  // ===================== AI GENERATOR HANDLERS =====================
+  // ===================== AI GENERATOR & CONTEXT CACHING HANDLERS =====================
+  const handleCreateManualCache = async (file?: File | null) => {
+    if (!file && !cacheRefText.trim()) {
+      showToast('error', 'Unggah file materi/PDF atau masukkan teks silabus referensi terlebih dahulu.');
+      return;
+    }
+    setIsCreatingCache(true);
+    try {
+      let filePayload: any = {};
+      if (file) {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Gagal membaca file materi.'));
+          reader.readAsDataURL(file);
+        });
+        filePayload = { fileBase64: base64, fileName: file.name, mimeType: file.type || '' };
+      }
+
+      const res = await fetch('/api/gemini/caches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          displayName: cacheRefTitle.trim() || file?.name || `Materi ${subject} (${grade})`,
+          subject,
+          grade,
+          textContent: cacheRefText.trim() || undefined,
+          ...filePayload
+        })
+      });
+      const data = await safeParseResponseJson(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Gagal membuat Context Cache.');
+      }
+      if (data.cache?.name) {
+        setSelectedCacheName(data.cache.name);
+        await loadActiveCaches();
+        setCacheRefTitle('');
+        setCacheRefText('');
+        showToast(
+          'success',
+          `Context Cache "${data.cache.displayName}" berhasil dibuat (${(data.cache.totalTokenCount || 0).toLocaleString()} token siap dipakai ulang)!`
+        );
+      }
+    } catch (err: any) {
+      showToast('error', err.message || 'Gagal membuat Context Cache.');
+    } finally {
+      setIsCreatingCache(false);
+    }
+  };
+
   const handleGenerateAI = async () => {
     setIsGenerating(true);
     setNotification(null);
+    setCodeExecutionTrace(null);
     try {
       const response = await fetch('/api/gemini/generate-questions', {
         method: 'POST',
@@ -445,11 +859,23 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           topic,
           difficulty,
           count,
-          questionTypes: [questionType]
+          questionTypes: [questionType],
+          cachedContentName: selectedCacheName || undefined,
+          useCodeExecution: codeExecutionEnabled && useCodeExecution,
+          autoGenerateCharts: codeExecutionEnabled && useCodeExecution
         })
       });
 
-      const data = await response.json();
+      const data = await safeParseResponseJson(response);
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || 'Gagal menghasilkan soal dengan Gemini AI.');
+      }
+      if (data.codeExecutionInfo?.usedCodeExecution) {
+        setCodeExecutionTrace({
+          executableCodes: data.codeExecutionInfo.executableCodes || [],
+          executionResults: data.codeExecutionInfo.executionResults || []
+        });
+      }
       if (data.success && data.questions?.length > 0) {
         const enriched: Question[] = data.questions.map((q: any) => ({
           ...q,
@@ -467,15 +893,58 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           ]
         }));
         setUnapprovedAiQuestions(enriched);
+        const cacheUsage = data.cacheUsage;
+        const cacheMsg =
+          cacheUsage?.usedCache && cacheUsage?.cachedTokenCount > 0
+            ? ` (Context Cache: ${Number(cacheUsage.cachedTokenCount).toLocaleString()} token dihemat!)`
+            : '';
+        const chartsCount = Number(data.codeExecutionInfo?.chartsGenerated || 0);
+        const execMsg = data.codeExecutionInfo?.usedCodeExecution
+          ? ` · Terverifikasi Python${chartsCount > 0 ? ` + ${chartsCount} Grafik Matplotlib` : ''}`
+          : '';
         showToast(
           'info',
-          `Gemini AI menghasilkan ${enriched.length} butir draft soal. Tinjau, lengkapi gambar jika perlu, lalu setujui masuk Bank Soal.`
+          `Gemini AI menghasilkan ${enriched.length} butir draft soal${cacheMsg}${execMsg}. Tinjau lalu setujui masuk Bank Soal.`
         );
       }
     } catch (err: any) {
       showToast('error', `Gagal menghasilkan soal: ${err.message}`);
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleVerifyQuestionWithCodeExecution = async (q: Question) => {
+    setVerifyingQuestionId(q.id);
+    try {
+      const res = await fetch('/api/gemini/code-execution', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          questionText: q.question,
+          options: q.options,
+          subject: q.subject || subject,
+          grade: q.grade || grade,
+          cachedContentName: selectedCacheName || undefined
+        })
+      });
+      const data = await safeParseResponseJson(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Gagal menjalankan Code Execution.');
+      }
+      setQuestionVerifications((prev) => ({
+        ...prev,
+        [q.id]: {
+          answer: data.answer || '',
+          executableCodes: data.executableCodes || [],
+          executionResults: data.executionResults || []
+        }
+      }));
+      showToast('success', 'Verifikasi jawaban dengan Python Code Execution selesai!');
+    } catch (err: any) {
+      showToast('error', err.message || 'Gagal memverifikasi soal dengan Code Execution.');
+    } finally {
+      setVerifyingQuestionId(null);
     }
   };
 
@@ -491,12 +960,45 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     setShowCreateExamModal(true);
   };
 
+  const handleEqualizeSelectedExamWeights = () => {
+    const chosen = questions.filter((q) => selectedExamQuestionIds.includes(q.id));
+    if (chosen.length === 0) return;
+    const equalized = distributeWeights100(chosen);
+    equalized.forEach((eq) => {
+      onUpdateQuestion(eq);
+    });
+    showToast('success', `Bobot ${equalized.length} soal terpilih dibagi rata menjadi total tepat 100.00.`);
+  };
+
+  const handleDistributeSelectedExamWeightsByDifficulty = () => {
+    const chosen = questions.filter((q) => selectedExamQuestionIds.includes(q.id));
+    if (chosen.length === 0) return;
+    const weighted = distributeWeightsByDifficulty100(chosen);
+    weighted.forEach((eq) => {
+      onUpdateQuestion(eq);
+    });
+    showToast(
+      'success',
+      `Bobot ${weighted.length} soal terpilih diatur otomatis berdasarkan tingkat kesulitan (Sulit > Sedang > Mudah, total 100.00).`
+    );
+  };
+
   const handleCreateExamSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const chosenQuestions =
-      selectedExamQuestionIds.length > 0
-        ? questions.filter((q) => selectedExamQuestionIds.includes(q.id))
-        : questions.slice(0, 5);
+    const chosenQuestions = questions.filter((q) => selectedExamQuestionIds.includes(q.id));
+    if (chosenQuestions.length === 0) {
+      showToast('error', 'Pilih minimal 1 butir soal untuk ujian ini.');
+      return;
+    }
+
+    const totalWeight = round2(chosenQuestions.reduce((s, q) => s + (Number(q.points) || 0), 0));
+    if (Math.abs(totalWeight - 100) > 0.001) {
+      showToast(
+        'error',
+        `Ujian tidak dapat diterbitkan! Total bobot soal terpilih saat ini ${totalWeight.toFixed(2)} dan WAJIB tepat 100.00. Klik "Bagi Rata (100.00)" untuk menyeimbangkan otomatis.`
+      );
+      return;
+    }
 
     const newExam: Exam = {
       id: `exam-${Date.now()}`,
@@ -519,6 +1021,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       shuffleOptions,
       packageType,
       approvedByAdmin: false,
+      allowTeacherMonitoring: false,
       allowReviewAfterExam: true,
       schoolId: currentUser.schoolId
     };
@@ -527,7 +1030,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     setShowCreateExamModal(false);
     showToast(
       'success',
-      `Ujian "${newExam.title}" (${chosenQuestions.length} soal) berhasil diajukan ke Admin Sekolah.`
+      `Ujian "${newExam.title}" (${chosenQuestions.length} soal · Total Bobot 100.00) berhasil diajukan ke Admin Sekolah.`
     );
   };
 
@@ -561,38 +1064,33 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     );
   });
 
-  const totalBankPoints = questions.reduce((sum, q) => sum + (q.points || 0), 0);
-  const totalPdfPoints = pdfDrafts.reduce((sum, q) => sum + (Number(q.points) || 0), 0);
+  const totalPdfPoints = round2(pdfDrafts.reduce((sum, q) => sum + (Number(q.points) || 0), 0));
+  const isPdfWeightExact100 = Math.abs(totalPdfPoints - 100) <= 0.001;
+  const problematicDraftsCount = pdfDrafts.filter((d) => getDraftIssues(d).length > 0).length;
+  const selectedExamQuestionsList = questions.filter((q) => selectedExamQuestionIds.includes(q.id));
+  const selectedExamTotalWeight = round2(
+    selectedExamQuestionsList.reduce((sum, q) => sum + (Number(q.points) || 0), 0)
+  );
+  const isExamWeightExact100 = selectedExamQuestionsList.length > 0 && Math.abs(selectedExamTotalWeight - 100) <= 0.001;
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12">
       {/* Teacher Portal Header */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-slate-200/80 dark:border-slate-800 pb-4">
         <div>
-          <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
+          <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
             Portal Guru & Pengajar · {currentUser.name}
           </span>
           <h2 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight mt-1">
-            Manajemen Soal PDF, Manual, Gambar Otomatis, & Ujian
+            Upload File Soal (.docx, .doc, .pdf), Buat Manual, & Terbitkan Ujian
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Upload soal PDF (ekstrak soal, kunci, & bobot poin), buat soal manual, tambahkan gambar AI atau upload sendiri.
+            Ekstrak otomatis rumus OMML/LaTeX/Kimia, tabel sel gabungan, teks Arab RTL, gambar soal/opsi, serta pratinjau wajib sebelum disimpan.
           </p>
         </div>
 
         {/* Tab Buttons */}
         <div className="flex flex-wrap items-center gap-1.5 p-1 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-800 rounded-xl">
-          <button
-            onClick={() => setActiveTab('bank')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
-              activeTab === 'bank'
-                ? 'bg-[#1B3644] text-white shadow-xs'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>Bank Soal ({questions.length})</span>
-          </button>
           <button
             onClick={() => setActiveTab('pdf_import')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
@@ -602,7 +1100,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             }`}
           >
             <FileUp className="w-3.5 h-3.5 text-teal-500" />
-            <span>Upload PDF {pdfDrafts.length > 0 ? `(${pdfDrafts.length})` : ''}</span>
+            <span>Upload File {pdfDrafts.length > 0 ? `(${pdfDrafts.length})` : ''}</span>
           </button>
           <button
             onClick={() => setActiveTab('manual')}
@@ -614,17 +1112,6 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           >
             <PenSquare className="w-3.5 h-3.5" />
             <span>Buat Manual</span>
-          </button>
-          <button
-            onClick={() => setActiveTab('ai_gen')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
-              activeTab === 'ai_gen'
-                ? 'bg-[#1B3644] text-white shadow-xs'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-teal-400" />
-            <span>AI Generator</span>
           </button>
           <button
             onClick={() => setActiveTab('exams')}
@@ -675,157 +1162,33 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1: Bank Soal Guru (dengan Bobot Poin, Gambar, Edit & Hapus) */}
-      {activeTab === 'bank' && (
-        <div className="space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Bank Soal Terverifikasi ({questions.length} Soal · Total {totalBankPoints} Poin)
-              </h3>
-              <p className="text-xs text-slate-400">
-                Kelola soal hasil upload PDF, input manual, maupun AI lengkap dengan bobot poin dan gambar soal.
-              </p>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={bankSearch}
-                  onChange={(e) => setBankSearch(e.target.value)}
-                  placeholder="Cari soal / mapel..."
-                  className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-48"
-                />
-              </div>
-              <button
-                onClick={() => setActiveTab('pdf_import')}
-                className="px-3 py-1.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <FileUp className="w-3.5 h-3.5" />
-                <span>Upload PDF</span>
-              </button>
-              <button
-                onClick={() => setActiveTab('manual')}
-                className="px-3 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <PenSquare className="w-3.5 h-3.5" />
-                <span>Buat Manual</span>
-              </button>
-            </div>
-          </div>
 
-          <div className="grid grid-cols-1 gap-3">
-            {filteredQuestions.map((q, idx) => (
-              <div
-                key={q.id}
-                className="bg-white dark:bg-[#1A2E3B] p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
-                      #{idx + 1} · {q.subject || 'Umum'}
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
-                      {q.cognitiveLevel || 'C3 (Menerapkan)'}
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                      {QUESTION_TYPE_LABELS[q.type]}
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
-                      Bobot: {q.points} Poin
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => setEditingQuestion({ ...q })}
-                      className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Edit3 className="w-3 h-3" />
-                      <span>Edit / Gambar</span>
-                    </button>
-                    <button
-                      onClick={() => onDeleteQuestion(q.id)}
-                      className="px-2.5 py-1 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-300 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      <span>Hapus</span>
-                    </button>
-                  </div>
-                </div>
-
-                <p className="text-xs font-semibold text-slate-900 dark:text-white leading-relaxed whitespace-pre-line">
-                  {q.question}
-                </p>
-
-                {q.imageUrl && (
-                  <div className="p-3 bg-slate-50 dark:bg-[#13242E] rounded-xl border border-slate-200/80 dark:border-slate-700 inline-block max-w-md">
-                    <img
-                      src={q.imageUrl}
-                      alt={q.imageCaption || 'Gambar Soal'}
-                      className="max-h-52 w-auto rounded-lg object-contain bg-white"
-                    />
-                    {q.imageCaption && (
-                      <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1.5 font-medium">
-                        {q.imageCaption}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {q.options && q.options.length > 0 && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {q.options.map((opt, oIdx) => (
-                      <div
-                        key={oIdx}
-                        className={`p-2 rounded-lg text-[11px] border ${
-                          opt === q.correctAnswer
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 font-semibold'
-                            : 'bg-slate-50 dark:bg-[#1E3340] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        <span className="font-bold mr-1.5">{String.fromCharCode(65 + oIdx)}.</span>
-                        {opt}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="p-2.5 bg-slate-50 dark:bg-[#1E3340] rounded-lg text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
-                  {(!q.options || q.options.length === 0) && (
-                    <p>
-                      <span className="font-bold text-emerald-700 dark:text-emerald-300">Kunci Jawaban: </span>
-                      {q.correctAnswer}
-                    </p>
-                  )}
-                  <p>
-                    <span className="font-bold text-slate-800 dark:text-slate-200">Pembahasan: </span>
-                    {q.explanation}
-                  </p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: Upload & Ekstrak File Soal PDF */}
+      {/* TAB 1: Upload & Ekstrak File Soal (.docx, .doc, .pdf) + Pratinjau & Koreksi Wajib */}
       {activeTab === 'pdf_import' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Upload Panel */}
-            <div className="lg:col-span-5 bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
-              <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-700">
-                <FileUp className="w-4 h-4 text-teal-600" />
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Upload Naskah Soal PDF
-                </h3>
+            <div className="lg:col-span-4 bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4 h-fit">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-700">
+                <div className="flex items-center gap-2">
+                  <FileUp className="w-4 h-4 text-teal-600" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Upload Naskah Soal
+                  </h3>
+                </div>
+                <a
+                  href="/api/templates/soal-ujian.docx"
+                  download="template-soal-examguard.docx"
+                  className="px-2.5 py-1 bg-slate-100 dark:bg-[#1E3340] hover:bg-teal-50 dark:hover:bg-teal-900/40 text-teal-700 dark:text-teal-300 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Template .docx</span>
+                </a>
               </div>
 
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                Unggah file PDF soal ujian (beserta kunci & bobot nilai bila ada). Aplikasi membaca seluruh butir soal, opsi jawaban, kunci jawaban, dan bobot/poin secara otomatis.
+                Mendukung <strong>.docx</strong>, <strong>.doc</strong> (konversi otomatis via LibreOffice), dan <strong>.pdf</strong> (teks & hasil scan OCR). Rumus Word OMML, MathType, kimia mhchem, tabel sel gabungan, teks Arab RTL, & gambar pada soal/opsi tetap utuh.
               </p>
 
               <div className="grid grid-cols-2 gap-3">
@@ -871,7 +1234,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <input
                   ref={pdfInputRef}
                   type="file"
-                  accept="application/pdf,.pdf"
+                  accept=".docx,.doc,.pdf,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                   className="hidden"
                   onChange={(e) => handleSelectPdfFile(e.target.files?.[0] || null)}
                 />
@@ -882,15 +1245,15 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div>
                     <p className="text-xs font-bold text-slate-900 dark:text-white truncate">{pdfFile.name}</p>
                     <p className="text-[11px] text-teal-600 dark:text-teal-300">
-                      {(pdfFile.size / 1024).toFixed(1)} KB · Klik untuk mengganti file PDF
+                      {(pdfFile.size / 1024).toFixed(1)} KB · Klik untuk mengganti file
                     </p>
                   </div>
                 ) : (
                   <div>
                     <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                      Klik atau seret file soal (.PDF) ke sini
+                      Klik atau seret file (.docx, .doc, .pdf)
                     </p>
-                    <p className="text-[11px] text-slate-400">Maksimal 18 MB · Pilihan Ganda, Uraian, & Kunci</p>
+                    <p className="text-[11px] text-slate-400">Maksimal 25 MB · PG (A–E), Menjodohkan, Isian, Uraian</p>
                   </div>
                 )}
               </div>
@@ -903,37 +1266,112 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 {isParsingPdf ? (
                   <>
                     <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    <span>Membaca Soal, Kunci, & Bobot PDF...</span>
+                    <span>Membaca Rumus, Tabel, Gambar & Kunci...</span>
                   </>
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4 text-teal-400" />
-                    <span>Baca & Ekstrak Semua Soal PDF</span>
+                    <span>Ekstrak & Pratinjau Soal</span>
                   </>
                 )}
               </button>
+
+              {uploadSourceMeta && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#13242E] border border-slate-200 dark:border-slate-700 text-[11px] space-y-1">
+                  <p className="font-bold text-slate-800 dark:text-slate-200">
+                    Parser: {uploadSourceMeta.format}
+                  </p>
+                  {uploadSourceMeta.detail && (
+                    <p className="text-slate-500 dark:text-slate-400">{uploadSourceMeta.detail}</p>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Extracted PDF Questions Review */}
-            <div className="lg:col-span-7 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Hasil Ekstraksi PDF ({pdfDrafts.length} Soal · Total {totalPdfPoints} Poin)
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    Periksa soal, edit bobot poin atau kunci jawaban, lalu buat gambar otomatis / upload gambar sendiri.
-                  </p>
+            {/* Extracted Questions Preview & Correction Panel */}
+            <div className="lg:col-span-8 space-y-4">
+              {/* Weight Running Total & Approval Bar */}
+              <div className="p-4 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <Eye className="w-4 h-4 text-teal-600" />
+                      <span>Pratinjau & Koreksi Wajib ({pdfDrafts.length} Soal)</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Data baru disimpan setelah Anda menyetujui. Kunci kosong tidak pernah ditebak otomatis.
+                    </p>
+                  </div>
+
+                  {pdfDrafts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDistributeDraftWeightsByDifficulty}
+                        title="Atur poin lebih tinggi untuk soal Sulit dibanding Sedang & Mudah (total 100.00)"
+                        className="px-3 py-1.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      >
+                        <Layers className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Poin per Kesulitan (100.00)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleEqualizeDraftWeights}
+                        className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-[#0B1820] rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      >
+                        <Scale className="w-3.5 h-3.5" />
+                        <span>Bagi Rata (100.00)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleApproveAllPdfDrafts}
+                        disabled={!isPdfWeightExact100 || problematicDraftsCount > 0}
+                        title={
+                          !isPdfWeightExact100
+                            ? 'Total bobot wajib tepat 100.00'
+                            : problematicDraftsCount > 0
+                            ? 'Perbaiki seluruh soal bermasalah terlebih dahulu'
+                            : 'Simpan semua soal terverifikasi'
+                        }
+                        className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 disabled:bg-slate-400 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Setujui & Simpan Semua</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {pdfDrafts.length > 0 && (
-                  <button
-                    onClick={handleApproveAllPdfDrafts}
-                    className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Setujui Semua ({pdfDrafts.length}) ke Bank Soal</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-700 text-xs">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span
+                        className={`font-bold tabular-nums px-2.5 py-1 rounded-lg border ${
+                          isPdfWeightExact100
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                            : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700'
+                        }`}
+                      >
+                        Total Bobot Berjalan: {totalPdfPoints.toFixed(2)} / 100.00
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Bobot Kesulitan: Mudah 1× · Sedang 2× · Sulit 3×
+                      </span>
+                      {!isPdfWeightExact100 && (
+                        <span className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">
+                          Wajib tepat 100.00 (selisih {(100 - totalPdfPoints).toFixed(2)})
+                        </span>
+                      )}
+                    </div>
+                    {problematicDraftsCount > 0 && (
+                      <span className="text-[11px] font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        {problematicDraftsCount} soal ditandai perlu diperiksa
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -941,248 +1379,741 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <div className="p-10 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
                   <FileUp className="w-8 h-8 text-slate-300 mx-auto" />
                   <p className="text-xs font-semibold text-slate-500">
-                    Belum ada hasil ekstraksi PDF.
+                    Belum ada soal yang diunggah.
                   </p>
                   <p className="text-[11px] text-slate-400">
-                    Unggah file PDF soal ujian di panel kiri, lalu klik "Baca & Ekstrak Semua Soal PDF".
+                    Unduh template Word (.docx) atau unggah file soal (.docx / .doc / .pdf) di panel kiri untuk melihat pratinjau tampilan siswa.
                   </p>
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {pdfDrafts.map((draft, idx) => (
-                    <div
-                      key={draft.id}
-                      className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-teal-200 dark:border-teal-800/80 shadow-xs space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
-                            Soal PDF #{idx + 1}
-                          </span>
-                          <select
-                            value={draft.type}
-                            onChange={(e) =>
-                              updatePdfDraft(draft.id, { type: e.target.value as QuestionType })
-                            }
-                            className="bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-0.5 text-[11px] font-semibold"
-                          >
-                            <option value="multiple_choice">Pilihan Ganda</option>
-                            <option value="essay">Uraian / Esai</option>
-                            <option value="true_false">Benar / Salah</option>
-                            <option value="fill_blank">Isian Singkat</option>
-                          </select>
-                          <div className="flex items-center gap-1 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2 py-0.5">
-                            <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                              Bobot Poin:
-                            </span>
-                            <input
-                              type="number"
-                              min={1}
-                              max={100}
-                              value={draft.points}
-                              onChange={(e) =>
-                                updatePdfDraft(draft.id, { points: Number(e.target.value) || 1 })
-                              }
-                              className="w-12 bg-transparent text-[11px] font-bold text-amber-800 dark:text-amber-200 text-center outline-none"
-                            />
-                          </div>
-                        </div>
+                  {pdfDrafts.map((draft, idx) => {
+                    const issues = getDraftIssues(draft);
+                    const hasIssues = issues.length > 0;
+                    const mode = draft.previewMode || 'split';
 
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            onClick={() => handleApprovePdfDraft(draft)}
-                            className="px-3 py-1 bg-teal-600 hover:bg-teal-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                          >
-                            <Check className="w-3 h-3" />
-                            <span>Setujui</span>
-                          </button>
-                          <button
-                            onClick={() =>
-                              setPdfDrafts((prev) => prev.filter((item) => item.id !== draft.id))
-                            }
-                            className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
-                            title="Hapus draft ini"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-500 mb-1">Teks Soal</label>
-                        <textarea
-                          rows={2}
-                          value={draft.question}
-                          onChange={(e) => updatePdfDraft(draft.id, { question: e.target.value })}
-                          className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs font-medium"
-                        />
-                      </div>
-
-                      {/* Image Controls for Extracted PDF Question */}
-                      <div className="p-3 bg-slate-50 dark:bg-[#13242E] rounded-xl border border-slate-200/80 dark:border-slate-700 space-y-2.5">
+                    return (
+                      <div
+                        key={draft.id}
+                        className={`p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border shadow-xs space-y-4 ${
+                          hasIssues
+                            ? 'border-amber-400 dark:border-amber-600'
+                            : 'border-teal-200 dark:border-teal-800/80'
+                        }`}
+                      >
+                        {/* Draft Card Header */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                            <ImageIcon className="w-3.5 h-3.5 text-teal-600" />
-                            <span>Gambar Soal</span>
-                            {draft.needsIllustration && !draft.imageUrl && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
-                                Soal merujuk gambar/diagram
-                              </span>
-                            )}
-                          </span>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleGenerateImageForDraft(draft, true)}
-                              disabled={generatingImageId === draft.id}
-                              className="px-2.5 py-1 bg-teal-600 hover:bg-teal-500 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-[#1B3644] text-white tabular-nums">
+                              Soal #{draft.number || idx + 1}
+                            </span>
+                            <select
+                              value={draft.type}
+                              onChange={(e) => {
+                                const nextType = e.target.value as QuestionType;
+                                updatePdfDraft(draft.id, {
+                                  type: nextType,
+                                  ...(nextType === 'multiple_choice' && (!draft.options || draft.options.length === 0)
+                                    ? { options: ['', '', '', '', ''] }
+                                    : nextType === 'true_false'
+                                    ? { options: ['Benar', 'Salah'] }
+                                    : {})
+                                });
+                              }}
+                              className="bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] font-semibold"
                             >
-                              <Wand2 className="w-3 h-3" />
-                              <span>
-                                {generatingImageId === draft.id
-                                  ? 'Membuat Gambar...'
-                                  : 'Buat Gambar Otomatis'}
+                              <option value="multiple_choice">Pilihan Ganda</option>
+                              <option value="matching">Menjodohkan</option>
+                              <option value="fill_blank">Isian Singkat</option>
+                              <option value="essay">Uraian / Esai</option>
+                              <option value="true_false">Benar / Salah</option>
+                            </select>
+
+                            <select
+                              value={draft.difficulty || 'Sedang'}
+                              onChange={(e) =>
+                                updatePdfDraft(draft.id, {
+                                  difficulty: e.target.value as 'Mudah' | 'Sedang' | 'Sulit'
+                                })
+                              }
+                              title="Tingkat kesulitan menentukan bobot otomatis saat pakai Poin per Kesulitan"
+                              className={`border rounded-lg px-2 py-1 text-[11px] font-bold ${
+                                DIFFICULTY_BADGE_CLASSES[draft.difficulty || 'Sedang']
+                              }`}
+                            >
+                              <option value="Mudah">Mudah (1×)</option>
+                              <option value="Sedang">Sedang (2×)</option>
+                              <option value="Sulit">Sulit (3×)</option>
+                            </select>
+
+                            <div className="flex items-center gap-1 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-2 py-0.5">
+                              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                Poin:
                               </span>
-                            </button>
-
-                            <label className="px-2.5 py-1 bg-white dark:bg-[#1E3340] border border-slate-300 dark:border-slate-600 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer">
-                              <Upload className="w-3 h-3" />
-                              <span>Upload Gambar</span>
                               <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0];
-                                  if (f) {
-                                    readImageFile(f, (dataUrl) =>
-                                      updatePdfDraft(draft.id, {
-                                        imageUrl: dataUrl,
-                                        imageCaption: f.name
-                                      })
-                                    );
-                                  }
-                                }}
-                              />
-                            </label>
-                          </div>
-                        </div>
-
-                        {draft.imageUrl && (
-                          <div className="flex flex-col sm:flex-row sm:items-start gap-3 pt-1">
-                            <img
-                              src={draft.imageUrl}
-                              alt={draft.imageCaption || 'Preview'}
-                              className="max-h-36 rounded-lg border border-slate-200 bg-white object-contain"
-                            />
-                            <div className="flex-1 space-y-2">
-                              <input
-                                type="text"
-                                value={draft.imageCaption || ''}
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={100}
+                                value={draft.points}
                                 onChange={(e) =>
-                                  updatePdfDraft(draft.id, { imageCaption: e.target.value })
+                                  updatePdfDraft(draft.id, {
+                                    points: Math.max(0, round2(parseFloat(e.target.value) || 0))
+                                  })
                                 }
-                                placeholder="Keterangan gambar (opsional)"
-                                className="w-full bg-white dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px]"
+                                className="w-16 bg-transparent text-[11px] font-bold text-amber-800 dark:text-amber-200 text-center outline-none tabular-nums"
                               />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updatePdfDraft(draft.id, { imageUrl: undefined, imageCaption: undefined })
-                                }
-                                className="text-[11px] text-rose-600 font-semibold hover:underline cursor-pointer"
-                              >
-                                Hapus Gambar
-                              </button>
                             </div>
                           </div>
-                        )}
-                      </div>
 
-                      {/* Options & Correct Answer */}
-                      {draft.options && draft.options.length > 0 ? (
-                        <div className="space-y-1.5">
-                          <label className="block text-[10px] font-bold text-slate-500">
-                            Opsi Jawaban (klik "Kunci" untuk memilih jawaban benar)
-                          </label>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            {draft.options.map((opt, oIdx) => {
-                              const isCorrect = opt === draft.correctAnswer;
-                              return (
-                                <div
-                                  key={oIdx}
-                                  className={`flex items-center gap-1.5 p-1.5 rounded-lg border ${
-                                    isCorrect
-                                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400'
-                                      : 'bg-slate-50 dark:bg-[#1E3340] border-slate-200 dark:border-slate-700'
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[10px] font-bold">
+                              {(['split', 'preview', 'edit'] as const).map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => updatePdfDraft(draft.id, { previewMode: m })}
+                                  className={`px-2 py-1 cursor-pointer ${
+                                    mode === m
+                                      ? 'bg-[#1B3644] text-white'
+                                      : 'bg-slate-50 dark:bg-[#1E3340] text-slate-600 dark:text-slate-300'
                                   }`}
                                 >
-                                  <span className="text-[11px] font-bold px-1.5">
-                                    {String.fromCharCode(65 + oIdx)}.
-                                  </span>
-                                  <input
-                                    type="text"
-                                    value={opt}
-                                    onChange={(e) => {
-                                      const nextVal = e.target.value;
-                                      const updatedOpts = [...(draft.options || [])];
-                                      const wasCorrect = draft.correctAnswer === opt;
-                                      updatedOpts[oIdx] = nextVal;
-                                      updatePdfDraft(draft.id, {
-                                        options: updatedOpts,
-                                        ...(wasCorrect ? { correctAnswer: nextVal } : {})
-                                      });
-                                    }}
-                                    className="flex-1 bg-transparent text-[11px] outline-none"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => updatePdfDraft(draft.id, { correctAnswer: opt })}
-                                    className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                                      isCorrect
-                                        ? 'bg-emerald-600 text-white'
-                                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
-                                    }`}
-                                  >
-                                    {isCorrect ? '✓ Kunci' : 'Pilih'}
-                                  </button>
-                                </div>
-                              );
-                            })}
+                                  {m === 'split' ? 'Pratinjau + Edit' : m === 'preview' ? 'Tampilan Siswa' : 'Edit Saja'}
+                                </button>
+                              ))}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleApprovePdfDraft(draft)}
+                              disabled={hasIssues}
+                              className="px-3 py-1 bg-teal-600 hover:bg-teal-500 disabled:bg-slate-400 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>Setujui</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPdfDrafts((prev) => prev.filter((item) => item.id !== draft.id))
+                              }
+                              className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
+                              title="Hapus draft ini"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
-                      ) : (
-                        <div>
-                          <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                            Kunci Jawaban / Pedoman Penskoran
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={draft.correctAnswer}
-                            onChange={(e) =>
-                              updatePdfDraft(draft.id, { correctAnswer: e.target.value })
-                            }
-                            className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-[11px]"
-                          />
-                        </div>
-                      )}
 
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-500 mb-1">Pembahasan</label>
-                        <input
-                          type="text"
-                          value={draft.explanation}
-                          onChange={(e) => updatePdfDraft(draft.id, { explanation: e.target.value })}
-                          className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px]"
-                        />
+                        {/* Validation Alerts */}
+                        {hasIssues && (
+                          <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex flex-wrap items-center gap-2 text-[11px] text-amber-900 dark:text-amber-200">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span className="font-bold">Perlu Diperiksa:</span>
+                            <span>{issues.join(' · ')}</span>
+                          </div>
+                        )}
+
+                        <div className={mode === 'split' ? 'grid grid-cols-1 xl:grid-cols-2 gap-4' : 'space-y-4'}>
+                          {/* STUDENT-EXACT PREVIEW PANE */}
+                          {(mode === 'split' || mode === 'preview') && (
+                            <div className="p-4 rounded-xl bg-[#10222B] text-slate-100 border border-slate-700 space-y-3">
+                              <div className="flex items-center justify-between text-[10px] font-bold text-teal-300 uppercase tracking-wider">
+                                <span>Pratinjau Tampilan Siswa (KaTeX + mhchem)</span>
+                                <span className="tabular-nums">{draft.points.toFixed(2)} Poin</span>
+                              </div>
+
+                              <RichContentRenderer
+                                text={draft.question}
+                                richHtml={draft.richHtml}
+                                className="text-sm font-medium text-white leading-relaxed"
+                                onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
+                              />
+
+                              {(draft.imageUrl || draft.croppedAreaImageUrl) && (
+                                <div className="pt-1">
+                                  <ZoomableQuestionImage
+                                    src={draft.imageUrl || draft.croppedAreaImageUrl || ''}
+                                    caption={
+                                      draft.imageCaption ||
+                                      (draft.croppedAreaImageUrl ? 'Potongan Area Soal (Scan Fallback)' : undefined)
+                                    }
+                                    maxHeightClass="max-h-56"
+                                    onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                  />
+                                </div>
+                              )}
+
+                              {draft.options && draft.options.length > 0 && (
+                                <div className="space-y-2 pt-1">
+                                  <p className="text-[10px] font-semibold text-slate-400">
+                                    Klik salah satu opsi di bawah untuk memilih jawaban yang benar:
+                                  </p>
+                                  {draft.options.map((opt, oIdx) => {
+                                    const optImg = draft.optionImages?.[oIdx];
+                                    const optHtml = draft.optionRichHtml?.[oIdx];
+                                    const isKey =
+                                      Boolean(opt) &&
+                                      Boolean(draft.correctAnswer) &&
+                                      opt.trim().toLowerCase() === draft.correctAnswer.trim().toLowerCase();
+                                    return (
+                                      <div
+                                        key={oIdx}
+                                        onClick={() => {
+                                          if (opt.trim()) {
+                                            updatePdfDraft(draft.id, { correctAnswer: opt });
+                                          }
+                                        }}
+                                        className={`p-2.5 rounded-xl border flex items-start gap-2.5 text-xs transition-colors cursor-pointer ${
+                                          isKey
+                                            ? 'bg-emerald-950/60 border-emerald-400 text-white'
+                                            : 'bg-[#182C37] hover:bg-[#1E3644] border-slate-700 text-slate-200'
+                                        }`}
+                                      >
+                                        <span
+                                          className={`w-6 h-6 rounded-lg flex items-center justify-center font-bold text-[11px] shrink-0 ${
+                                            isKey ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-100'
+                                          }`}
+                                        >
+                                          {String.fromCharCode(65 + oIdx)}
+                                        </span>
+                                        <div className="flex-1 min-w-0 space-y-1.5">
+                                          <RichContentRenderer
+                                            text={opt}
+                                            richHtml={optHtml || undefined}
+                                            className="text-xs"
+                                            onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
+                                          />
+                                          {optImg && (
+                                            <ZoomableQuestionImage
+                                              src={optImg}
+                                              caption={`Gambar Opsi ${String.fromCharCode(65 + oIdx)}`}
+                                              maxHeightClass="max-h-28"
+                                              onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                            />
+                                          )}
+                                        </div>
+                                        <span
+                                          className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                            isKey
+                                              ? 'bg-emerald-500 text-white'
+                                              : 'bg-slate-800 text-slate-400 border border-slate-700'
+                                          }`}
+                                        >
+                                          {isKey ? '✓ Kunci' : 'Pilih'}
+                                        </span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {draft.type !== 'multiple_choice' && draft.type !== 'true_false' && (
+                                <div className="pt-2 border-t border-slate-700/70">
+                                  <span className="text-[10px] font-bold text-emerald-300 uppercase tracking-wider block mb-1">
+                                    Kunci Jawaban / Rubrik Resmi
+                                  </span>
+                                  {mode === 'preview' ? (
+                                    <input
+                                      type="text"
+                                      value={draft.correctAnswer}
+                                      placeholder="Ketik kunci jawaban yang benar..."
+                                      onChange={(e) =>
+                                        updatePdfDraft(draft.id, { correctAnswer: e.target.value })
+                                      }
+                                      className="w-full bg-[#182C37] border border-slate-600 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                    />
+                                  ) : (
+                                    <RichContentRenderer
+                                      text={draft.correctAnswer || '— Belum diisi —'}
+                                      className="text-xs text-emerald-200"
+                                    />
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* INLINE CORRECTION EDITOR PANE */}
+                          {(mode === 'split' || mode === 'edit') && (
+                            <div className="space-y-3">
+                              <div>
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
+                                  <label className="block text-[10px] font-bold text-slate-500">
+                                    Edit Teks / Rumus LaTeX ($...$ atau \ce&#123;...&#125;)
+                                  </label>
+                                </div>
+                                <div className="flex flex-wrap gap-1 mb-1.5">
+                                  {MATH_SYMBOL_SNIPPETS.slice(0, 14).map((sn) => (
+                                    <button
+                                      key={sn.label}
+                                      type="button"
+                                      title={sn.title}
+                                      onClick={() => {
+                                        const clearSimpleHtml =
+                                          draft.richHtml && !/<table|<img/i.test(draft.richHtml)
+                                            ? { richHtml: undefined }
+                                            : {};
+                                        updatePdfDraft(draft.id, {
+                                          question: `${draft.question}${draft.question && !draft.question.endsWith(' ') ? ' ' : ''}${sn.insert}`,
+                                          ...clearSimpleHtml
+                                        });
+                                      }}
+                                      className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1E3340] hover:bg-teal-50 dark:hover:bg-teal-900/40 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                                    >
+                                      {sn.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <textarea
+                                  rows={3}
+                                  value={draft.question}
+                                  onChange={(e) => {
+                                    const clearSimpleHtml =
+                                      draft.richHtml && !/<table|<img/i.test(draft.richHtml)
+                                        ? { richHtml: undefined }
+                                        : {};
+                                    updatePdfDraft(draft.id, {
+                                      question: e.target.value,
+                                      ...clearSimpleHtml
+                                    });
+                                  }}
+                                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs font-medium"
+                                />
+                              </div>
+
+                              {draft.richHtml !== undefined && (
+                                <div>
+                                  <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                    HTML Kaya / Tabel / RTL (Opsional)
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={draft.richHtml || ''}
+                                    onChange={(e) =>
+                                      updatePdfDraft(draft.id, { richHtml: e.target.value || undefined })
+                                    }
+                                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2 text-[11px] font-mono"
+                                  />
+                                </div>
+                              )}
+
+                              {/* Question Image Upload / Replace / Remove */}
+                              <div className="p-2.5 bg-slate-50 dark:bg-[#13242E] rounded-xl border border-slate-200/80 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                                  <ImageIcon className="w-3.5 h-3.5 text-teal-600" />
+                                  <span>Gambar Soal</span>
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <label className="px-2.5 py-1 bg-white dark:bg-[#1E3340] border border-slate-300 dark:border-slate-600 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer">
+                                    <Upload className="w-3 h-3" />
+                                    <span>Upload / Ganti Gambar</span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        const f = e.target.files?.[0];
+                                        if (f) {
+                                          readImageFile(f, (dataUrl) =>
+                                            updatePdfDraft(draft.id, {
+                                              imageUrl: dataUrl,
+                                              imageCaption: f.name
+                                            })
+                                          );
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                  {draft.imageUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updatePdfDraft(draft.id, {
+                                          imageUrl: undefined,
+                                          imageCaption: undefined
+                                        })
+                                      }
+                                      className="px-2 py-1 text-[11px] text-rose-600 font-semibold hover:underline cursor-pointer"
+                                    >
+                                      Hapus Gambar
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Options A-E & Answer Key Editor (with per-option images!) */}
+                              {draft.type === 'multiple_choice' || draft.type === 'true_false' ? (
+                                <div className="space-y-2">
+                                  <div className="flex items-center justify-between">
+                                    <label className="text-[10px] font-bold text-slate-500">
+                                      Opsi A–E & Kunci Jawaban (Jangan biarkan kunci kosong)
+                                    </label>
+                                    {draft.type === 'multiple_choice' && (draft.options?.length || 0) < 5 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const cur = draft.options || [];
+                                          const curImgs = draft.optionImages || [];
+                                          updatePdfDraft(draft.id, {
+                                            options: [...cur, ''],
+                                            optionImages: [...curImgs, null]
+                                          });
+                                        }}
+                                        className="text-[10px] font-bold text-teal-600 hover:underline cursor-pointer"
+                                      >
+                                        + Tambah Opsi ({String.fromCharCode(65 + (draft.options?.length || 0))})
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <div className="space-y-1.5">
+                                    {(draft.options || []).map((opt, oIdx) => {
+                                      const isCorrect =
+                                        Boolean(draft.correctAnswer) &&
+                                        opt.trim().toLowerCase() === draft.correctAnswer.trim().toLowerCase();
+                                      const optImg = draft.optionImages?.[oIdx];
+                                      return (
+                                        <div
+                                          key={oIdx}
+                                          className={`p-2 rounded-lg border space-y-1.5 ${
+                                            isCorrect
+                                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400'
+                                              : 'bg-slate-50 dark:bg-[#1E3340] border-slate-200 dark:border-slate-700'
+                                          }`}
+                                        >
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="text-[11px] font-bold px-1">
+                                              {String.fromCharCode(65 + oIdx)}.
+                                            </span>
+                                            <input
+                                              type="text"
+                                              value={opt}
+                                              placeholder={`Teks / LaTeX opsi ${String.fromCharCode(65 + oIdx)}`}
+                                              onChange={(e) => {
+                                                const nextVal = e.target.value;
+                                                const updatedOpts = [...(draft.options || [])];
+                                                const wasCorrect = isCorrect;
+                                                updatedOpts[oIdx] = nextVal;
+                                                updatePdfDraft(draft.id, {
+                                                  options: updatedOpts,
+                                                  ...(wasCorrect ? { correctAnswer: nextVal } : {})
+                                                });
+                                              }}
+                                              className="flex-1 bg-transparent text-[11px] outline-none"
+                                            />
+                                            <label
+                                              className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 text-[10px] cursor-pointer"
+                                              title="Upload gambar untuk opsi ini"
+                                            >
+                                              📷
+                                              <input
+                                                type="file"
+                                                accept="image/*"
+                                                className="hidden"
+                                                onChange={(e) => {
+                                                  const f = e.target.files?.[0];
+                                                  if (f) {
+                                                    readImageFile(f, (dataUrl) => {
+                                                      const nextImgs = [...(draft.optionImages || new Array(draft.options?.length || 5).fill(null))];
+                                                      nextImgs[oIdx] = dataUrl;
+                                                      updatePdfDraft(draft.id, { optionImages: nextImgs });
+                                                    });
+                                                  }
+                                                }}
+                                              />
+                                            </label>
+                                            <button
+                                              type="button"
+                                              onClick={() => updatePdfDraft(draft.id, { correctAnswer: opt })}
+                                              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                                isCorrect
+                                                  ? 'bg-emerald-600 text-white'
+                                                  : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                              }`}
+                                            >
+                                              {isCorrect ? '✓ Kunci' : 'Pilih'}
+                                            </button>
+                                          </div>
+                                          {optImg && (
+                                            <div className="flex items-center gap-2 pl-5">
+                                              <img
+                                                src={optImg}
+                                                alt={`Opsi ${String.fromCharCode(65 + oIdx)}`}
+                                                className="h-12 rounded border bg-white object-contain"
+                                              />
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  const nextImgs = [...(draft.optionImages || [])];
+                                                  nextImgs[oIdx] = null;
+                                                  updatePdfDraft(draft.id, { optionImages: nextImgs });
+                                                }}
+                                                className="text-[10px] text-rose-600 hover:underline cursor-pointer"
+                                              >
+                                                Hapus gambar opsi
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                                    Kunci Jawaban / Pedoman Penskoran *
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={draft.correctAnswer}
+                                    placeholder="Isi kunci jawaban resmi..."
+                                    onChange={(e) =>
+                                      updatePdfDraft(draft.id, { correctAnswer: e.target.value })
+                                    }
+                                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-[11px]"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           </div>
+
+          {/* Persistent Uploaded / Saved Questions Quick-Control Panel (manual points, key, difficulty) */}
+          {questions.length > 0 && (
+            <div className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-700">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-teal-600" />
+                    <span>Daftar Soal Terunggah & Siap Ujian ({questions.length} Butir)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Atur poin manual, tingkat kesulitan (Sulit lebih tinggi), atau pilih jawaban yang benar sebelum menyusun ujian.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const weighted = distributeWeightsByDifficulty100(questions);
+                      weighted.forEach((wq) => onUpdateQuestion(wq));
+                      showToast(
+                        'success',
+                        `Poin ${weighted.length} soal diatur otomatis menurut tingkat kesulitan (Sulit > Sedang > Mudah, total 100.00).`
+                      );
+                    }}
+                    className="px-3 py-1.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-teal-400" />
+                    <span>Poin per Kesulitan (100.00)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const eq = distributeWeights100(questions);
+                      eq.forEach((item) => onUpdateQuestion(item));
+                      showToast('success', `Bobot ${eq.length} soal dibagi rata menjadi total tepat 100.00.`);
+                    }}
+                    className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-[#0B1820] rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    <span>Bagi Rata (100.00)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openCreateExamModal();
+                      setSelectedExamQuestionIds(questions.map((q) => q.id));
+                    }}
+                    className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Susun Ujian</span>
+                  </button>
+                </div>
+              </div>
+
+              {(() => {
+                const totalSavedPoints = round2(questions.reduce((s, q) => s + (Number(q.points) || 0), 0));
+                const isSavedExact100 = Math.abs(totalSavedPoints - 100) <= 0.001;
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span
+                      className={`font-bold tabular-nums px-2.5 py-1 rounded-lg border ${
+                        isSavedExact100
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                          : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                      }`}
+                    >
+                      Akumulasi Poin Saat Ini: {totalSavedPoints.toFixed(2)} / 100.00
+                    </span>
+                    <div className="relative w-full sm:w-64">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={bankSearch}
+                        onChange={(e) => setBankSearch(e.target.value)}
+                        placeholder="Cari soal..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg text-xs"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="space-y-3">
+                {questions
+                  .filter((q) => {
+                    const kw = bankSearch.trim().toLowerCase();
+                    if (!kw) return true;
+                    return (
+                      q.question.toLowerCase().includes(kw) ||
+                      (q.subject || '').toLowerCase().includes(kw) ||
+                      (q.correctAnswer || '').toLowerCase().includes(kw)
+                    );
+                  })
+                  .map((q, qIdx) => {
+                    const diff = q.difficulty || 'Sedang';
+                    return (
+                      <div
+                        key={q.id}
+                        className="p-4 rounded-xl border border-slate-200/80 dark:border-slate-700 bg-slate-50/70 dark:bg-[#13242E] space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-[#1B3644] text-white tabular-nums">
+                              #{q.number || qIdx + 1}
+                            </span>
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                              {QUESTION_TYPE_LABELS[q.type]}
+                            </span>
+                            <select
+                              value={diff}
+                              onChange={(e) =>
+                                onUpdateQuestion({
+                                  ...q,
+                                  difficulty: e.target.value as 'Mudah' | 'Sedang' | 'Sulit'
+                                })
+                              }
+                              className={`border rounded-lg px-2 py-0.5 text-[11px] font-bold ${DIFFICULTY_BADGE_CLASSES[diff]}`}
+                              title="Pilih tingkat kesulitan"
+                            >
+                              <option value="Mudah">Mudah (1×)</option>
+                              <option value="Sedang">Sedang (2×)</option>
+                              <option value="Sulit">Sulit (3×)</option>
+                            </select>
+                            <div className="flex items-center gap-1 bg-white dark:bg-[#1E3340] border border-amber-300 dark:border-amber-700 rounded-lg px-2 py-0.5">
+                              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                Poin:
+                              </span>
+                              <input
+                                type="number"
+                                step="0.01"
+                                min={0}
+                                max={100}
+                                value={q.points}
+                                onChange={(e) =>
+                                  onUpdateQuestion({
+                                    ...q,
+                                    points: Math.max(0, round2(parseFloat(e.target.value) || 0))
+                                  })
+                                }
+                                className="w-14 bg-transparent text-[11px] font-bold text-slate-900 dark:text-white text-center outline-none tabular-nums"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingQuestion(q)}
+                              className="px-2.5 py-1 bg-white dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 hover:border-teal-500 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3 text-teal-600" />
+                              <span>Edit Lengkap</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteQuestion(q.id)}
+                              className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
+                              title="Hapus soal"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="text-xs text-slate-800 dark:text-slate-100">
+                          <RichContentRenderer
+                            text={q.question}
+                            richHtml={q.richHtml}
+                            onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
+                          />
+                        </div>
+
+                        {q.options && q.options.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {q.options.map((opt, oIdx) => {
+                              const isKey =
+                                Boolean(opt) &&
+                                Boolean(q.correctAnswer) &&
+                                opt.trim().toLowerCase() === q.correctAnswer.trim().toLowerCase();
+                              return (
+                                <button
+                                  key={oIdx}
+                                  type="button"
+                                  onClick={() => {
+                                    if (opt.trim()) {
+                                      onUpdateQuestion({ ...q, correctAnswer: opt });
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                    isKey
+                                      ? 'bg-emerald-600 text-white border-emerald-600 font-bold'
+                                      : 'bg-white dark:bg-[#1E3340] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-emerald-400'
+                                  }`}
+                                  title="Klik untuk memilih jawaban ini sebagai kunci"
+                                >
+                                  <span className="font-bold">{String.fromCharCode(65 + oIdx)}.</span>
+                                  <RichContentRenderer text={opt} className="inline-block" />
+                                  {isKey && <span>✓</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              Kunci Jawaban:
+                            </span>
+                            <input
+                              type="text"
+                              value={q.correctAnswer}
+                              placeholder="Isi jawaban yang benar..."
+                              onChange={(e) =>
+                                onUpdateQuestion({ ...q, correctAnswer: e.target.value })
+                              }
+                              className="flex-1 min-w-[200px] bg-white dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1238,21 +2169,23 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
               >
                 <option value="multiple_choice">Pilihan Ganda</option>
+                <option value="matching">Menjodohkan</option>
+                <option value="fill_blank">Isian Singkat</option>
                 <option value="essay">Uraian / Esai</option>
                 <option value="true_false">Benar / Salah</option>
-                <option value="fill_blank">Isian Singkat</option>
               </select>
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Bobot / Poin Soal</label>
               <input
                 type="number"
-                min={1}
+                step="0.01"
+                min={0.01}
                 max={100}
                 required
                 value={mPoints}
-                onChange={(e) => setMPoints(Number(e.target.value) || 1)}
-                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs font-bold"
+                onChange={(e) => setMPoints(Math.max(0.01, round2(parseFloat(e.target.value) || 0)))}
+                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs font-bold tabular-nums"
               />
             </div>
           </div>
@@ -1301,15 +2234,40 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-semibold mb-1">Teks Pertanyaan</label>
+            <label className="block text-xs font-semibold mb-1">
+              Teks Pertanyaan (Mendukung LaTeX $...$, pangkat x^2 / 10^-5, dan kimia \ce&#123;...&#125;)
+            </label>
+            <div className="flex flex-wrap gap-1 mb-1.5">
+              {MATH_SYMBOL_SNIPPETS.map((sn) => (
+                <button
+                  key={sn.label}
+                  type="button"
+                  title={sn.title}
+                  onClick={() =>
+                    setMQuestionText((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${sn.insert}`)
+                  }
+                  className="px-2 py-0.5 rounded bg-slate-100 dark:bg-[#1E3340] hover:bg-teal-50 dark:hover:bg-teal-900/40 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {sn.label}
+                </button>
+              ))}
+            </div>
             <textarea
               rows={3}
               required
               value={mQuestionText}
               onChange={(e) => setMQuestionText(e.target.value)}
-              placeholder="Contoh: Perhatikan segitiga siku-siku ABC dengan panjang sisi AB = 6 cm dan BC = 8 cm. Hitunglah panjang sisi miring AC!"
+              placeholder="Contoh: Hitung hasil $2^5 + 10^{-3}$ atau reaksi $\\ce{H2SO4 + 2NaOH -> Na2SO4 + 2H2O}$"
               className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-xs"
             />
+            {mQuestionText.trim() && (
+              <div className="mt-2 p-3 rounded-xl bg-[#10222B] text-slate-100 border border-slate-700">
+                <span className="text-[10px] font-bold text-teal-300 uppercase tracking-wider block mb-1">
+                  Pratinjau Rumus & Teks Siswa
+                </span>
+                <RichContentRenderer text={mQuestionText} className="text-xs text-white" />
+              </div>
+            )}
           </div>
 
           {/* Question Illustration Section (Auto AI OR Manual Upload) */}
@@ -1497,17 +2455,23 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             </div>
           )}
 
-          {(mType === 'essay' || mType === 'fill_blank') && (
+          {(mType === 'essay' || mType === 'fill_blank' || mType === 'matching') && (
             <div>
               <label className="block text-xs font-semibold mb-1">
-                Kunci Jawaban / Pedoman Penskoran
+                {mType === 'matching'
+                  ? 'Kunci Jawaban Pasangan Menjodohkan (misal: 1-C, 2-A, 3-B)'
+                  : 'Kunci Jawaban / Pedoman Penskoran'}
               </label>
               <textarea
                 rows={2}
                 required
                 value={mCorrectAnswer}
                 onChange={(e) => setMCorrectAnswer(e.target.value)}
-                placeholder="Tuliskan jawaban benar atau rubrik poin uraian..."
+                placeholder={
+                  mType === 'matching'
+                    ? 'Tuliskan pasangan jawaban yang benar (misal: 1-C, 2-A, 3-B)...'
+                    : 'Tuliskan jawaban benar atau rubrik poin uraian...'
+                }
                 className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs"
               />
             </div>
@@ -1536,263 +2500,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         </form>
       )}
 
-      {/* TAB 4: AI Question Generator dengan Mandatory Guru Approval */}
-      {activeTab === 'ai_gen' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-5 bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
-            <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-700">
-              <Sparkles className="w-4 h-4 text-teal-600" />
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Parameter Soal Gemini AI</h3>
-            </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Mata Pelajaran
-              </label>
-              <input
-                type="text"
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Topik / Kompetensi Dasar (KD)
-              </label>
-              <input
-                type="text"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-                placeholder="misal: Integral Tentu dan Luas Daerah"
-                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Tingkat Taksonomi Bloom
-                </label>
-                <select
-                  value={cognitiveLevel}
-                  onChange={(e) => setCognitiveLevel(e.target.value as CognitiveLevel)}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-                >
-                  <option value="C1 (Mengingat)">C1 (Mengingat)</option>
-                  <option value="C2 (Memahami)">C2 (Memahami)</option>
-                  <option value="C3 (Menerapkan)">C3 (Menerapkan)</option>
-                  <option value="C4 (Menganalisis)">C4 (Menganalisis)</option>
-                  <option value="C5 (Mengevaluasi)">C5 (Mengevaluasi)</option>
-                  <option value="C6 (Mencipta)">C6 (Mencipta)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Jenis Soal
-                </label>
-                <select
-                  value={questionType}
-                  onChange={(e) => setQuestionType(e.target.value as QuestionType)}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-                >
-                  <option value="multiple_choice">Pilihan Ganda</option>
-                  <option value="essay">Uraian / Esai (Rubrik)</option>
-                  <option value="true_false">Benar / Salah</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs font-semibold mb-1">Kesulitan</label>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as 'Mudah' | 'Sedang' | 'Sulit')}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-                >
-                  <option value="Mudah">Mudah</option>
-                  <option value="Sedang">Sedang</option>
-                  <option value="Sulit">Sulit</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">Jumlah</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={count}
-                  onChange={(e) => setCount(Number(e.target.value) || 5)}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold mb-1">Bobot Poin</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={aiDefaultPoints}
-                  onChange={(e) => setAiDefaultPoints(Number(e.target.value) || 10)}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-xs"
-                />
-              </div>
-            </div>
-
-            <button
-              onClick={handleGenerateAI}
-              disabled={isGenerating}
-              className="w-full py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              {isGenerating ? (
-                <>
-                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  <span>Menyusun Soal & Rubrik Penilaian...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  <span>Generate Draf Soal dengan AI</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {/* Draf AI Pending Guru Review */}
-          <div className="lg:col-span-7 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Draf Soal AI Menunggu Verifikasi Guru ({unapprovedAiQuestions.length})
-              </h3>
-              <span className="text-[10px] text-amber-600 font-bold bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded">
-                Wajib Ditinjau Sebelum Masuk Bank Soal
-              </span>
-            </div>
-
-            {unapprovedAiQuestions.length === 0 ? (
-              <div className="p-8 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
-                <p className="text-xs text-slate-400">
-                  Belum ada draf soal yang dihasilkan. Klik tombol generate di samping.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {unapprovedAiQuestions.map((q) => (
-                  <div
-                    key={q.id}
-                    className="p-4 bg-white dark:bg-[#1A2E3B] rounded-xl border border-teal-300 dark:border-teal-800 space-y-3"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] font-bold text-teal-600">
-                          {q.cognitiveLevel} · {QUESTION_TYPE_LABELS[q.type]}
-                        </span>
-                        <div className="flex items-center gap-1 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded">
-                          <span className="text-[10px] font-bold text-amber-700">Poin:</span>
-                          <input
-                            type="number"
-                            min={1}
-                            value={q.points}
-                            onChange={(e) =>
-                              setUnapprovedAiQuestions((prev) =>
-                                prev.map((item) =>
-                                  item.id === q.id
-                                    ? { ...item, points: Number(e.target.value) || 1 }
-                                    : item
-                                )
-                              )
-                            }
-                            className="w-10 bg-transparent text-[10px] font-bold text-center outline-none"
-                          />
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => handleApproveAiQuestion(q)}
-                        className="px-3 py-1 bg-teal-600 hover:bg-teal-500 text-white rounded-lg text-xs font-bold flex items-center gap-1 shadow-xs cursor-pointer"
-                      >
-                        <Check className="w-3 h-3" />
-                        <span>Setujui Masuk Bank Soal</span>
-                      </button>
-                    </div>
-
-                    <p className="text-xs font-semibold text-slate-900 dark:text-white">{q.question}</p>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleGenerateImageForDraft(q, false)}
-                        disabled={generatingImageId === q.id}
-                        className="px-2.5 py-1 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                      >
-                        <Wand2 className="w-3 h-3" />
-                        <span>
-                          {generatingImageId === q.id ? 'Membuat...' : 'Buat Gambar Otomatis'}
-                        </span>
-                      </button>
-                      <label className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer">
-                        <Upload className="w-3 h-3" />
-                        <span>Upload Gambar</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) {
-                              readImageFile(f, (dataUrl) =>
-                                setUnapprovedAiQuestions((prev) =>
-                                  prev.map((item) =>
-                                    item.id === q.id
-                                      ? { ...item, imageUrl: dataUrl, imageCaption: f.name }
-                                      : item
-                                  )
-                                )
-                              );
-                            }
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    {q.imageUrl && (
-                      <img
-                        src={q.imageUrl}
-                        alt={q.imageCaption || 'Ilustrasi Soal AI'}
-                        className="max-h-40 rounded-lg border border-slate-200 bg-white object-contain"
-                      />
-                    )}
-
-                    {q.options && (
-                      <div className="grid grid-cols-2 gap-2 text-[11px]">
-                        {q.options.map((opt, i) => (
-                          <div
-                            key={i}
-                            className={`p-2 rounded-lg border ${
-                              opt === q.correctAnswer
-                                ? 'bg-emerald-50 text-emerald-900 border-emerald-300 font-semibold'
-                                : 'bg-slate-50 dark:bg-[#1E3340] dark:border-slate-700'
-                            }`}
-                          >
-                            {opt}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <p className="text-[11px] text-slate-500">
-                      <span className="font-bold">Pembahasan: </span>
-                      {q.explanation}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* TAB 5: Buat Ujian & Ajukan ke Admin Sekolah */}
       {activeTab === 'exams' && (
@@ -1829,10 +2537,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
                 <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
 
-                <div className="flex items-center justify-between text-[11px] text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
                   <span>KKM: {ex.passingScore || 75}</span>
                   <span>Acak Soal: {ex.shuffleQuestions ? 'Ya' : 'Tidak'}</span>
-                  <span>Paket: {ex.packageType || 'Paket A & B'}</span>
+                  <span className={ex.allowTeacherMonitoring ? 'text-teal-600 font-semibold' : 'text-slate-400'}>
+                    {ex.allowTeacherMonitoring ? '✓ Monitoring Mapel Diizinkan' : '🔒 Monitoring: Admin Sekolah'}
+                  </span>
                 </div>
               </div>
             ))}
@@ -1884,7 +2594,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
       {/* Modal Edit Soal & Gambar di Bank Soal */}
       {editingQuestion && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
@@ -1899,7 +2609,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveEditedQuestion} className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
                   <label className="block font-semibold mb-1">Mata Pelajaran</label>
                   <input
@@ -1912,19 +2622,37 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   />
                 </div>
                 <div>
+                  <label className="block font-semibold mb-1">Tingkat Kesulitan</label>
+                  <select
+                    value={editingQuestion.difficulty || 'Sedang'}
+                    onChange={(e) =>
+                      setEditingQuestion({
+                        ...editingQuestion,
+                        difficulty: e.target.value as 'Mudah' | 'Sedang' | 'Sulit'
+                      })
+                    }
+                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 font-semibold"
+                  >
+                    <option value="Mudah">Mudah (1×)</option>
+                    <option value="Sedang">Sedang (2×)</option>
+                    <option value="Sulit">Sulit (3×)</option>
+                  </select>
+                </div>
+                <div>
                   <label className="block font-semibold mb-1">Bobot Poin</label>
                   <input
                     type="number"
-                    min={1}
+                    step="0.01"
+                    min={0}
                     max={100}
                     value={editingQuestion.points}
                     onChange={(e) =>
                       setEditingQuestion({
                         ...editingQuestion,
-                        points: Number(e.target.value) || 1
+                        points: Math.max(0, round2(parseFloat(e.target.value) || 0))
                       })
                     }
-                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 font-bold"
+                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 font-bold tabular-nums"
                   />
                 </div>
                 <div>
@@ -1951,6 +2679,24 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
               <div>
                 <label className="block font-semibold mb-1">Teks Pertanyaan</label>
+                <div className="flex flex-wrap gap-1 mb-1.5">
+                  {MATH_SYMBOL_SNIPPETS.slice(0, 14).map((sn) => (
+                    <button
+                      key={sn.label}
+                      type="button"
+                      title={sn.title}
+                      onClick={() =>
+                        setEditingQuestion({
+                          ...editingQuestion,
+                          question: `${editingQuestion.question}${editingQuestion.question && !editingQuestion.question.endsWith(' ') ? ' ' : ''}${sn.insert}`
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#1E3340] hover:bg-teal-50 dark:hover:bg-teal-900/40 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      {sn.label}
+                    </button>
+                  ))}
+                </div>
                 <textarea
                   rows={3}
                   required
@@ -1960,6 +2706,14 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   }
                   className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2.5"
                 />
+                {editingQuestion.question.trim() && (
+                  <div className="mt-2 p-2.5 rounded-xl bg-[#10222B] text-white border border-slate-700">
+                    <span className="text-[10px] font-bold text-teal-300 uppercase block mb-1">
+                      Pratinjau Rumus
+                    </span>
+                    <RichContentRenderer text={editingQuestion.question} className="text-xs text-white" />
+                  </div>
+                )}
               </div>
 
               {/* Image Editor inside Modal */}
@@ -2213,35 +2967,69 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 </label>
               </div>
 
-              {/* Select Questions from Bank */}
-              <div className="space-y-1.5 pt-1">
-                <div className="flex items-center justify-between">
+              {/* Select Questions from Bank + Weight = 100.00 Enforcer */}
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold">
-                    Pilih Soal dari Bank ({selectedExamQuestionIds.length} terpilih)
+                    Pilih Soal ({selectedExamQuestionIds.length} terpilih)
                   </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedExamQuestionIds(
-                        selectedExamQuestionIds.length === questions.length
-                          ? []
-                          : questions.map((q) => q.id)
-                      )
-                    }
-                    className="text-[11px] font-bold text-teal-600 hover:underline cursor-pointer"
-                  >
-                    {selectedExamQuestionIds.length === questions.length
-                      ? 'Kosongkan'
-                      : 'Pilih Semua'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleDistributeSelectedExamWeightsByDifficulty}
+                      disabled={selectedExamQuestionsList.length === 0}
+                      title="Atur poin otomatis: soal Sulit lebih tinggi dari Sedang dan Mudah"
+                      className="px-2.5 py-1 bg-[#1B3644] hover:bg-[#132833] disabled:opacity-40 text-white rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Layers className="w-3 h-3 text-teal-400" />
+                      <span>Poin per Kesulitan</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleEqualizeSelectedExamWeights}
+                      disabled={selectedExamQuestionsList.length === 0}
+                      className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0B1820] rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Scale className="w-3 h-3" />
+                      <span>Bagi Rata (100.00)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedExamQuestionIds(
+                          selectedExamQuestionIds.length === questions.length
+                            ? []
+                            : questions.map((q) => q.id)
+                        )
+                      }
+                      className="text-[11px] font-bold text-teal-600 hover:underline cursor-pointer"
+                    >
+                      {selectedExamQuestionIds.length === questions.length
+                        ? 'Kosongkan'
+                        : 'Pilih Semua'}
+                    </button>
+                  </div>
                 </div>
-                <div className="max-h-44 overflow-y-auto space-y-1.5 p-2 bg-slate-50 dark:bg-[#13242E] rounded-xl border border-slate-200 dark:border-slate-700">
+
+                <div
+                  className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-between tabular-nums ${
+                    isExamWeightExact100
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <span>Total Bobot Ujian: {selectedExamTotalWeight.toFixed(2)} / 100.00</span>
+                  <span>{isExamWeightExact100 ? '✓ Siap Terbit' : 'Wajib tepat 100.00'}</span>
+                </div>
+
+                <div className="max-h-60 overflow-y-auto space-y-1.5 p-2 bg-slate-50 dark:bg-[#13242E] rounded-xl border border-slate-200 dark:border-slate-700">
                   {questions.map((q, idx) => {
                     const checked = selectedExamQuestionIds.includes(q.id);
+                    const diff = q.difficulty || 'Sedang';
                     return (
-                      <label
+                      <div
                         key={q.id}
-                        className="flex items-start gap-2 p-1.5 rounded-lg hover:bg-white dark:hover:bg-[#1E3340] cursor-pointer"
+                        className="flex items-center gap-2 p-1.5 rounded-lg hover:bg-white dark:hover:bg-[#1E3340]"
                       >
                         <input
                           type="checkbox"
@@ -2255,17 +3043,55 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                               );
                             }
                           }}
-                          className="mt-0.5"
+                          className="cursor-pointer"
                         />
                         <div className="flex-1 min-w-0">
                           <p className="text-[11px] font-medium truncate">
                             #{idx + 1} · {q.question}
                           </p>
-                          <p className="text-[10px] text-slate-400">
-                            {q.subject || 'Umum'} · {q.points} Poin{q.imageUrl ? ' · 🖼 Bergambar' : ''}
+                          <p className="text-[10px] text-slate-400 truncate">
+                            {q.subject || 'Umum'} · Kunci: {q.correctAnswer || 'Kosong'} {q.imageUrl ? '· Bergambar' : ''}
                           </p>
                         </div>
-                      </label>
+                        <select
+                          value={diff}
+                          onChange={(e) =>
+                            onUpdateQuestion({
+                              ...q,
+                              difficulty: e.target.value as 'Mudah' | 'Sedang' | 'Sulit'
+                            })
+                          }
+                          className={`border rounded-md px-1 py-0.5 text-[10px] font-bold ${DIFFICULTY_BADGE_CLASSES[diff]}`}
+                          title="Tingkat kesulitan soal"
+                        >
+                          <option value="Mudah">Mudah</option>
+                          <option value="Sedang">Sedang</option>
+                          <option value="Sulit">Sulit</option>
+                        </select>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min={0}
+                          max={100}
+                          value={q.points}
+                          onChange={(e) =>
+                            onUpdateQuestion({
+                              ...q,
+                              points: Math.max(0, round2(parseFloat(e.target.value) || 0))
+                            })
+                          }
+                          className="w-16 bg-white dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-0.5 text-[11px] font-bold text-center tabular-nums"
+                          title="Edit bobot soal"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setEditingQuestion(q)}
+                          className="p-1 text-slate-400 hover:text-teal-600 cursor-pointer"
+                          title="Edit soal & pilih kunci jawaban"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -2281,7 +3107,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-lg font-bold cursor-pointer"
+                  disabled={!isExamWeightExact100}
+                  className="px-4 py-1.5 bg-teal-600 hover:bg-teal-500 disabled:bg-slate-400 disabled:cursor-not-allowed text-white rounded-lg font-bold cursor-pointer"
                 >
                   Ajukan ke Admin Sekolah
                 </button>
@@ -2327,6 +3154,12 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           </div>
         </div>
       )}
+
+      <ImageLightbox
+        imageUrl={lightboxImage?.src || null}
+        caption={lightboxImage?.caption}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

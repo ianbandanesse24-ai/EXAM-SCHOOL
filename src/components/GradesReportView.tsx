@@ -25,6 +25,13 @@ export const GradesReportView: React.FC<GradesReportViewProps> = ({ attempts }) 
     document.body.removeChild(link);
   };
 
+  const avgScore =
+    attempts.length > 0
+      ? (attempts.reduce((acc, a) => acc + (a.score || 0), 0) / attempts.length).toFixed(1)
+      : '0.0';
+  const cleanAttempts = attempts.filter((a) => a.violations.length === 0 && a.status !== 'disqualified').length;
+  const integrityRate = attempts.length > 0 ? ((cleanAttempts / attempts.length) * 100).toFixed(1) : '100.0';
+
   return (
     <div className="space-y-6 animate-fadeIn pb-12">
       {/* Top Bar */}
@@ -41,7 +48,8 @@ export const GradesReportView: React.FC<GradesReportViewProps> = ({ attempts }) 
         <div className="flex items-center gap-2">
           <button
             onClick={handleExportCSV}
-            className="px-3.5 py-2 bg-white dark:bg-[#1A2E3B] hover:bg-slate-50 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold flex items-center gap-2 shadow-xs transition-colors cursor-pointer"
+            disabled={attempts.length === 0}
+            className="px-3.5 py-2 bg-white dark:bg-[#1A2E3B] hover:bg-slate-50 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold flex items-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5 text-teal-600" />
             <span>Export CSV</span>
@@ -61,13 +69,15 @@ export const GradesReportView: React.FC<GradesReportViewProps> = ({ attempts }) 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-[#1A2E3B] p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
           <p className="text-[11px] font-semibold text-slate-400 uppercase">Rata-rata Skor Keseluruhan</p>
-          <h3 className="text-2xl font-bold text-teal-600 dark:text-teal-400 mt-1">89.6 / 100</h3>
-          <span className="text-[11px] text-emerald-600 font-semibold mt-1 block">Tuntas KKM Nasional</span>
+          <h3 className="text-2xl font-bold text-teal-600 dark:text-teal-400 mt-1">{avgScore} / 100</h3>
+          <span className="text-[11px] text-emerald-600 font-semibold mt-1 block">
+            {attempts.length > 0 ? 'Berdasarkan lembar ujian terkumpul' : 'Belum ada data ujian'}
+          </span>
         </div>
 
         <div className="bg-white dark:bg-[#1A2E3B] p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
           <p className="text-[11px] font-semibold text-slate-400 uppercase">Tingkat Integritas Bebas Curang</p>
-          <h3 className="text-2xl font-bold text-slate-900 dark:text-white mt-1">94.8%</h3>
+          <h3 className="text-2xl font-bold text-slate-900 dark:text-white mt-1">{integrityRate}%</h3>
           <span className="text-[11px] text-slate-400 mt-1 block">Rasio kepatuhan anti-nyontek</span>
         </div>
 
@@ -97,7 +107,14 @@ export const GradesReportView: React.FC<GradesReportViewProps> = ({ attempts }) 
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
-              {attempts.map((att) => {
+              {attempts.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-xs text-slate-400">
+                    Belum ada siswa yang mengumpulkan lembar ujian.
+                  </td>
+                </tr>
+              ) : (
+                attempts.map((att) => {
                 const isPassed = (att.score || 0) >= 75;
                 return (
                   <tr key={att.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
@@ -141,7 +158,8 @@ export const GradesReportView: React.FC<GradesReportViewProps> = ({ attempts }) 
                     </td>
                   </tr>
                 );
-              })}
+              })
+              )}
             </tbody>
           </table>
         </div>

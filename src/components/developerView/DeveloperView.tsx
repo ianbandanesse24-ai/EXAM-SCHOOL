@@ -27,7 +27,8 @@ import {
   EyeOff,
   RefreshCw,
   Link2,
-  Unlink
+  Unlink,
+  Terminal
 } from 'lucide-react';
 import { SchoolTenant, ServerHealthMetric, AuditLog } from '../../types';
 import {
@@ -35,6 +36,7 @@ import {
   SupabaseSyncStatus,
   SUPABASE_SQL_SCHEMA
 } from '../../services/supabaseSync';
+import { safeParseResponseJson } from '../../utils/safeFetchJson';
 
 interface DeveloperViewProps {
   tenants: SchoolTenant[];
@@ -115,20 +117,96 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
   const [newStudentQuota, setNewStudentQuota] = useState(1000);
   const [newAiQuota, setNewAiQuota] = useState(300000);
 
-  // Edit tenant modal states
+  // Edit tenant modal states & non-destructive archive modal
   const [editAdminPassword, setEditAdminPassword] = useState('');
+  const [archiveTargetTenant, setArchiveTargetTenant] = useState<SchoolTenant | null>(null);
 
-  // Global AI Rate Limit & Server Secrets Status
+  // Global AI Rate Limit, Server Secrets, Context Caching & Code Execution States
   const [aiRateLimitRpm, setAiRateLimitRpm] = useState(120);
   const [secretsStatus, setSecretsStatus] = useState<{ geminiConfigured: boolean; supabaseConfigured: boolean } | null>(null);
+  const [contextCacheEnabled, setContextCacheEnabled] = useState(true);
+  const [codeExecutionEnabled, setCodeExecutionEnabled] = useState(true);
+  const [contextCacheTtl, setContextCacheTtl] = useState(3600);
+  const [contextCacheStats, setContextCacheStats] = useState<{
+    cacheHits: number;
+    cachedTokensSaved: number;
+    cachesCreated: number;
+    lastHitAt: string | null;
+  }>({ cacheHits: 0, cachedTokensSaved: 0, cachesCreated: 0, lastHitAt: null });
+  const [codeExecutionStats, setCodeExecutionStats] = useState<{
+    executionsCount: number;
+    successfulOutputs: number;
+    lastExecutedAt: string | null;
+  }>({ executionsCount: 0, successfulOutputs: 0, lastExecutedAt: null });
+  const [activeCaches, setActiveCaches] = useState<Array<{
+    name: string;
+    displayName: string;
+    model: string;
+    createTime: string | null;
+    expireTime: string | null;
+    totalTokenCount: number;
+  }>>([]);
+  const [loadingCaches, setLoadingCaches] = useState(false);
+
+  const safeCopyText = async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // fall through to textarea fallback
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const loadContextCachingState = async () => {
+    setLoadingCaches(true);
+    try {
+      const res = await fetch('/api/gemini/caches');
+      if (res.ok) {
+        const data = await safeParseResponseJson(res);
+        if (data.config) {
+          setContextCacheEnabled(Boolean(data.config.enabled));
+          if (typeof data.config.codeExecutionEnabled === 'boolean') {
+            setCodeExecutionEnabled(Boolean(data.config.codeExecutionEnabled));
+          }
+          setContextCacheTtl(Number(data.config.defaultTtlSeconds) || 3600);
+          if (Number(data.config.aiRateLimitRpm) > 0) {
+            setAiRateLimitRpm(Number(data.config.aiRateLimitRpm));
+          }
+        }
+        if (data.stats) setContextCacheStats(data.stats);
+        if (data.codeExecutionStats) setCodeExecutionStats(data.codeExecutionStats);
+        if (Array.isArray(data.caches)) setActiveCaches(data.caches);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingCaches(false);
+    }
+  };
 
   React.useEffect(() => {
     fetch('/api/secrets/status')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? safeParseResponseJson(r) : null))
       .then((data) => {
         if (data) setSecretsStatus(data);
       })
       .catch(() => {});
+    loadContextCachingState();
   }, []);
 
   const filteredTenants = tenants.filter((t) => 
@@ -244,11 +322,15 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
     setTimeout(() => setNotification(null), 4000);
   };
 
-  const handleCopySchoolUrl = (tenant: SchoolTenant) => {
+  const handleCopySchoolUrl = async (tenant: SchoolTenant) => {
     const fullUrl = `${window.location.origin}/sekolah/${tenant.slug}`;
-    navigator.clipboard?.writeText(fullUrl);
+    const copied = await safeCopyText(fullUrl);
     setCopiedId(tenant.id);
-    setNotification(`URL Portal Sekolah "${tenant.name}" disalin: ${fullUrl}`);
+    setNotification(
+      copied
+        ? `URL Portal Sekolah "${tenant.name}" disalin: ${fullUrl}`
+        : `URL Portal Sekolah "${tenant.name}": ${fullUrl}`
+    );
     setTimeout(() => setCopiedId(null), 2000);
     setTimeout(() => setNotification(null), 3500);
   };
@@ -354,17 +436,27 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
         <div className="bg-white dark:bg-[#1A2E3B] p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800">
           <p className="text-[11px] font-semibold text-slate-400 uppercase">Sekolah Terdaftar</p>
           <h3 className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">{tenants.length} Tenant</h3>
-          <span className="text-[10px] text-teal-600 font-semibold mt-0.5 block">100% Lisensi Aktif</span>
+          <span className="text-[10px] text-teal-600 font-semibold mt-0.5 block">
+            {tenants.filter((t) => t.status === 'active').length} Aktif · Data Terproteksi
+          </span>
         </div>
         <div className="bg-white dark:bg-[#1A2E3B] p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800">
-          <p className="text-[11px] font-semibold text-slate-400 uppercase">Total Peserta Terdaftar</p>
-          <h3 className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">3,250 Siswa</h3>
-          <span className="text-[10px] text-emerald-600 font-semibold mt-0.5 block">1,420 Sedang Ujian</span>
+          <p className="text-[11px] font-semibold text-slate-400 uppercase">Total Kuota Siswa</p>
+          <h3 className="text-2xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+            {tenants.reduce((acc, t) => acc + (t.usedStudents || 0), 0).toLocaleString()} Siswa
+          </h3>
+          <span className="text-[10px] text-emerald-600 font-semibold mt-0.5 block">
+            Kapasitas {tenants.reduce((acc, t) => acc + (t.studentQuota || 0), 0).toLocaleString()}
+          </span>
         </div>
         <div className="bg-white dark:bg-[#1A2E3B] p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800">
           <p className="text-[11px] font-semibold text-slate-400 uppercase">Konsumsi Token AI</p>
-          <h3 className="text-2xl font-bold text-teal-600 dark:text-teal-400 mt-1 tabular-nums">321.5 K</h3>
-          <span className="text-[10px] text-slate-400 mt-0.5 block">Dari 1.05 M Kuota Global</span>
+          <h3 className="text-2xl font-bold text-teal-600 dark:text-teal-400 mt-1 tabular-nums">
+            {(tenants.reduce((acc, t) => acc + (t.usedAiTokens || 0), 0) / 1000).toFixed(1)} K
+          </h3>
+          <span className="text-[10px] text-slate-400 mt-0.5 block">
+            Dari {(tenants.reduce((acc, t) => acc + (t.aiQuotaTokens || 0), 0) / 1000000).toFixed(2)} M Kuota
+          </span>
         </div>
         <div className="bg-white dark:bg-[#1A2E3B] p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800">
           <p className="text-[11px] font-semibold text-slate-400 uppercase">Status Beban Server</p>
@@ -515,16 +607,11 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                   </button>
 
                   <button
-                    onClick={() => {
-                      if (confirm(`Yakin ingin menghapus data tenant sekolah "${t.name}"?`)) {
-                        onDeleteTenant(t.id);
-                        onRecordAudit('DELETE_TENANT', t.name, 'Menghapus tenant sekolah dari platform.');
-                      }
-                    }}
-                    className="p-1.5 text-rose-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                    title="Hapus Sekolah"
+                    onClick={() => setArchiveTargetTenant(t)}
+                    className="p-1.5 text-amber-500 hover:text-amber-700 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                    title="Nonaktifkan Sekolah (Data Tetap Tersimpan)"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Lock className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
@@ -804,9 +891,13 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(SUPABASE_SQL_SCHEMA);
-                  setNotification('Skrip SQL Schema Supabase berhasil disalin ke clipboard!');
+                onClick={async () => {
+                  const ok = await safeCopyText(SUPABASE_SQL_SCHEMA);
+                  setNotification(
+                    ok
+                      ? 'Skrip SQL Schema Supabase berhasil disalin ke clipboard!'
+                      : 'Clipboard dibatasi browser — silakan blok & salin teks SQL di bawah ini secara manual.'
+                  );
                   setTimeout(() => setNotification(null), 4000);
                 }}
                 className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
@@ -872,64 +963,292 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Global AI Engine Policy (Managed via Server Secrets) */}
+      {/* TAB 4: Global AI Engine Policy & Context Caching (Managed via Server Secrets) */}
       {activeTab === 'config' && (
-        <div className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs max-w-2xl space-y-4">
-          <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-            <Sparkles className="w-4 h-4 text-teal-600" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Kebijakan Engine AI Platform (Gemini 4)</h3>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+              <Sparkles className="w-4 h-4 text-teal-600" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Kebijakan Engine AI Platform</h3>
+            </div>
+
+            <div className="space-y-4 text-xs">
+              <div className="p-4 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800/50 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-teal-600" />
+                    Kredensial AI di Secrets Server
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                      secretsStatus?.geminiConfigured
+                        ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {secretsStatus === null
+                      ? 'Memeriksa...'
+                      : secretsStatus.geminiConfigured
+                      ? '● Aktif di Secrets'
+                      : '○ Belum Diatur'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  API Key Gemini dibaca langsung dari <strong>Settings &gt; Secrets</strong> (<span className="font-mono">GEMINI_API_KEY</span>) di server.
+                </p>
+              </div>
+
+              {/* Context Caching Toggle */}
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-900 dark:text-white">Fitur Context Caching</p>
+                    <p className="text-[11px] text-slate-400">
+                      Menyimpan dokumen PDF/materi besar di cache model agar pembuatan soal berulang jauh lebih hemat token &amp; cepat.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !contextCacheEnabled;
+                      setContextCacheEnabled(next);
+                      await fetch('/api/gemini/caches/config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: next, defaultTtlSeconds: contextCacheTtl }),
+                      });
+                      onRecordAudit('TOGGLE_CONTEXT_CACHING', 'Gemini Context Cache', `Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
+                      setNotification(`Fitur Context Caching ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      setTimeout(() => setNotification(null), 3000);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                      contextCacheEnabled
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {contextCacheEnabled ? '● AKTIF' : '○ NONAKTIF'}
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Masa Simpan Cache Default (TTL)
+                  </label>
+                  <select
+                    value={contextCacheTtl}
+                    onChange={async (e) => {
+                      const ttl = Number(e.target.value);
+                      setContextCacheTtl(ttl);
+                      await fetch('/api/gemini/caches/config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: contextCacheEnabled, codeExecutionEnabled, defaultTtlSeconds: ttl }),
+                      });
+                    }}
+                    className="w-full bg-white dark:bg-[#152733] border border-slate-200 dark:border-slate-700 rounded-xl p-2 text-xs"
+                  >
+                    <option value={1800}>30 Menit (1.800 detik)</option>
+                    <option value={3600}>1 Jam (3.600 detik)</option>
+                    <option value={21600}>6 Jam (21.600 detik)</option>
+                    <option value={86400}>24 Jam (86.400 detik)</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Code Execution Toggle */}
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Terminal className="w-3.5 h-3.5 text-teal-600" />
+                      <span>Fitur Code Execution (Python Sandbox)</span>
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Gemini menjalankan kode Python di sandbox server untuk menghitung &amp; memverifikasi kunci jawaban soal STEM/eksak secara akurat.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !codeExecutionEnabled;
+                      setCodeExecutionEnabled(next);
+                      await fetch('/api/gemini/caches/config', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          enabled: contextCacheEnabled,
+                          codeExecutionEnabled: next,
+                          defaultTtlSeconds: contextCacheTtl,
+                        }),
+                      });
+                      onRecordAudit('TOGGLE_CODE_EXECUTION', 'Gemini Code Execution', `Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}.`);
+                      setNotification(`Fitur Code Execution ${next ? 'diaktifkan' : 'dinonaktifkan'}!`);
+                      setTimeout(() => setNotification(null), 3000);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                      codeExecutionEnabled
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {codeExecutionEnabled ? '● AKTIF' : '○ NONAKTIF'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Global Rate Limit (Request Per Menit)
+                </label>
+                <input
+                  type="number"
+                  value={aiRateLimitRpm}
+                  onChange={(e) => setAiRateLimitRpm(Number(e.target.value))}
+                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="pt-1">
+                <button
+                  onClick={async () => {
+                    await fetch('/api/gemini/caches/config', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        enabled: contextCacheEnabled,
+                        codeExecutionEnabled,
+                        defaultTtlSeconds: contextCacheTtl,
+                        aiRateLimitRpm,
+                      }),
+                    });
+                    onRecordAudit('UPDATE_AI_CONFIG', 'Gemini AI Engine', `Batas RPM ${aiRateLimitRpm}, Context Caching: ${contextCacheEnabled ? 'ON' : 'OFF'}, Code Execution: ${codeExecutionEnabled ? 'ON' : 'OFF'}`);
+                    setNotification('Kebijakan Engine AI, Context Caching & Code Execution berhasil disimpan!');
+                    setTimeout(() => setNotification(null), 3000);
+                  }}
+                  className="w-full py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Simpan Kebijakan Engine AI
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="space-y-4 text-xs">
-            <div className="p-4 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800/50 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 text-teal-600" />
-                  Kredensial AI Tersimpan di Secrets Server
-                </span>
-                <span
-                  className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
-                    secretsStatus?.geminiConfigured
-                      ? 'bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {secretsStatus === null
-                    ? 'Memeriksa...'
-                    : secretsStatus.geminiConfigured
-                    ? '● Aktif di Secrets'
-                    : '○ Belum Diatur di Secrets'}
-                </span>
+          {/* Right column: Active Context Caches & Code Execution Monitor */}
+          <div className="lg:col-span-7 bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Monitor Context Cache &amp; Code Execution ({activeCaches.length} Cache Aktif)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Pemakaian cache memori Gemini serta verifikasi eksekusi kode Python pada pembuatan soal.
+                </p>
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                API Key Gemini dikelola secara aman langsung melalui panel <strong>Settings &gt; Secrets</strong> (<span className="font-mono">GEMINI_API_KEY</span>) pada runtime server dan tidak pernah disimpan atau dikirim ke browser.
-              </p>
-            </div>
-
-            <div>
-              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Global Rate Limit (Request Per Menit)
-              </label>
-              <input
-                type="number"
-                value={aiRateLimitRpm}
-                onChange={(e) => setAiRateLimitRpm(Number(e.target.value))}
-                className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 text-xs text-slate-800 dark:text-slate-100"
-              />
-            </div>
-
-            <div className="pt-2">
               <button
-                onClick={() => {
-                  onRecordAudit('UPDATE_AI_CONFIG', 'Gemini AI Engine', `Memperbarui batas RPM menjadi ${aiRateLimitRpm}`);
-                  setNotification('Kebijakan Engine AI global berhasil disimpan!');
-                  setTimeout(() => setNotification(null), 3000);
-                }}
-                className="px-5 py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+                type="button"
+                onClick={loadContextCachingState}
+                disabled={loadingCaches}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
-                Simpan Kebijakan AI
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingCaches ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
               </button>
             </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200/70 dark:border-slate-700">
+                <span className="text-[10px] text-slate-400 uppercase font-semibold">Cache Hits</span>
+                <p className="text-lg font-bold text-teal-600 dark:text-teal-400 tabular-nums">{contextCacheStats.cacheHits}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200/70 dark:border-slate-700">
+                <span className="text-[10px] text-slate-400 uppercase font-semibold">Token Dihemat</span>
+                <p className="text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  {contextCacheStats.cachedTokensSaved.toLocaleString()}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200/70 dark:border-slate-700">
+                <span className="text-[10px] text-slate-400 uppercase font-semibold">Cache Dibuat</span>
+                <p className="text-lg font-bold text-slate-800 dark:text-white tabular-nums">{contextCacheStats.cachesCreated}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200/70 dark:border-slate-700">
+                <span className="text-[10px] text-slate-400 uppercase font-semibold">Code Execution</span>
+                <p className="text-lg font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                  {codeExecutionStats.executionsCount} <span className="text-[10px] font-medium text-slate-400">({codeExecutionStats.successfulOutputs} OK)</span>
+                </p>
+              </div>
+            </div>
+
+            {activeCaches.length === 0 ? (
+              <div className="p-8 text-center rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 space-y-1.5">
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Belum ada Context Cache aktif saat ini.
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Cache akan dibuat otomatis saat guru mengunggah PDF soal besar atau membuat cache materi referensi di menu AI Generator.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
+                {activeCaches.map((cache) => (
+                  <div
+                    key={cache.name}
+                    className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-bold text-slate-900 dark:text-white truncate">{cache.displayName}</p>
+                      <p className="text-[10px] font-mono text-slate-400 truncate">{cache.name}</p>
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500 dark:text-slate-300">
+                        <span className="font-bold text-teal-600 dark:text-teal-400">
+                          {cache.totalTokenCount.toLocaleString()} token
+                        </span>
+                        {cache.expireTime && (
+                          <span>· Kedaluwarsa: {new Date(cache.expireTime).toLocaleString('id-ID')}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await fetch('/api/gemini/caches/ttl', {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: cache.name, ttlSeconds: contextCacheTtl }),
+                          });
+                          if (res.ok) {
+                            setNotification(`TTL cache "${cache.displayName}" diperpanjang!`);
+                            loadContextCachingState();
+                          }
+                        }}
+                        className="px-2.5 py-1.5 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                      >
+                        Perpanjang TTL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await fetch('/api/gemini/caches', {
+                            method: 'DELETE',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: cache.name }),
+                          });
+                          if (res.ok) {
+                            setNotification(`Cache "${cache.displayName}" dihapus.`);
+                            loadContextCachingState();
+                          }
+                        }}
+                        className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
+                        title="Hapus Cache"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1365,6 +1684,51 @@ export const DeveloperView: React.FC<DeveloperViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Non-destructive Deactivate School Confirmation Modal */}
+      {archiveTargetTenant && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Nonaktifkan Portal Sekolah?
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-300 leading-relaxed">
+                  Untuk melindungi data terdaftar, sekolah <strong>{archiveTargetTenant.name}</strong> serta seluruh akun, soal, dan peraturannya <strong>tidak akan dihapus</strong>. Status portal hanya diubah ke nonaktif dan dapat diaktifkan kembali kapan saja.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setArchiveTargetTenant(null)}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteTenant(archiveTargetTenant.id);
+                  onRecordAudit(
+                    'ARCHIVE_TENANT',
+                    archiveTargetTenant.name,
+                    'Menonaktifkan portal sekolah tanpa menghapus data & peraturan tersimpan.'
+                  );
+                  setArchiveTargetTenant(null);
+                }}
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Nonaktifkan (Simpan Data)
+              </button>
+            </div>
           </div>
         </div>
       )}

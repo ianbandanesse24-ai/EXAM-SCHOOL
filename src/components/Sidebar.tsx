@@ -26,13 +26,15 @@ interface SidebarProps {
   currentTab: string;
   setCurrentTab: (tab: string) => void;
   currentUser: User;
+  canTeacherMonitor?: boolean;
   onLogout: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({ 
   currentTab, 
   setCurrentTab, 
-  currentUser, 
+  currentUser,
+  canTeacherMonitor = false,
   onLogout 
 }) => {
   const getNavItems = (role: UserRole) => {
@@ -49,7 +51,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       case 'school_admin':
         return [
           { id: 'dashboard', label: 'Dashboard Sekolah', icon: LayoutDashboard },
-          { id: 'admin_approvals', label: 'Persetujuan Ujian', icon: CheckCircle2, badge: 'Penting' },
+          { id: 'admin_approvals', label: 'Persetujuan & Progres Ujian', icon: CheckCircle2, badge: 'Penting' },
+          { id: 'admin_proctoring', label: 'Monitoring Ujian Live', icon: ShieldAlert, badge: 'Live' },
           { id: 'admin_master', label: 'Data Master & Kelas', icon: Building },
           { id: 'admin_users', label: 'Guru & Siswa (Reset)', icon: Users },
           { id: 'admin_policy', label: 'Kebijakan Anti-Nyontek', icon: ShieldAlert },
@@ -58,12 +61,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       case 'teacher':
         return [
           { id: 'dashboard', label: 'Dashboard Guru', icon: LayoutDashboard },
-          { id: 'teacher_bank', label: 'Bank Soal & Gambar', icon: BookOpen },
-          { id: 'teacher_pdf_import', label: 'Upload Soal PDF', icon: FileUp, badge: 'PDF' },
+          { id: 'teacher_pdf_import', label: 'Upload Soal File (Lengkap)', icon: FileUp, badge: 'File' },
           { id: 'teacher_manual', label: 'Buat Soal Manual', icon: PenSquare },
-          { id: 'teacher_ai_gen', label: 'AI Generator & Approval', icon: Sparkles, badge: 'AI' },
           { id: 'teacher_exams', label: 'Susun & Ajukan Ujian', icon: Layers },
-          { id: 'proctoring', label: 'Pengawasan Kamera Live', icon: ShieldAlert, badge: 'Live' },
+          ...(canTeacherMonitor
+            ? [{ id: 'proctoring', label: 'Monitoring Ujian Mapel', icon: ShieldAlert, badge: 'Diizinkan' }]
+            : []),
           { id: 'teacher_remedial', label: 'Remedial & Susulan', icon: RotateCcw },
           { id: 'grades', label: 'Nilai & Analisis', icon: Award },
         ];

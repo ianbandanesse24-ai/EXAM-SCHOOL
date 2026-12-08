@@ -20,19 +20,24 @@ import {
   Unlock,
   Sliders,
   UserX,
-  CheckCircle
+  CheckCircle,
+  Eye
 } from 'lucide-react';
 import { User, Exam, MasterClass, SystemSettings, ExamAttempt, ViolationLog, SchoolTenant } from '../../types';
+import { safeParseResponseJson } from '../../utils/safeFetchJson';
 
 interface SchoolAdminViewProps {
   currentUser: User;
   tenant?: SchoolTenant;
   users: User[];
   onAddUser: (u: User) => void;
+  onAddUsersBulk?: (users: User[]) => void;
   onUpdateUser: (u: User) => void;
   exams: Exam[];
   onApproveExam: (examId: string) => void;
   onRejectExam: (examId: string) => void;
+  onToggleExamTeacherMonitoring: (examId: string, allow: boolean) => void;
+  onOpenProctoring?: () => void;
   masterClasses: MasterClass[];
   onAddClass: (c: MasterClass) => void;
   settings: SystemSettings;
@@ -47,10 +52,13 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
   tenant,
   users,
   onAddUser,
+  onAddUsersBulk,
   onUpdateUser,
   exams,
   onApproveExam,
   onRejectExam,
+  onToggleExamTeacherMonitoring,
+  onOpenProctoring,
   masterClasses,
   onAddClass,
   settings,
@@ -70,12 +78,17 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
     else if (activeTabKey === 'dashboard') setActiveTab('approvals');
   }, [activeTabKey]);
   const [search, setSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'teacher' | 'student'>('all');
   const [notification, setNotification] = useState<string | null>(null);
 
   // Modals
   const [showAddClassModal, setShowAddClassModal] = useState(false);
   const [showAddUserModal, setShowAddUserModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [selectedClassRoster, setSelectedClassRoster] = useState<MasterClass | null>(null);
+  const [classRosterSearch, setClassRosterSearch] = useState('');
+  const [importRole, setImportRole] = useState<'student' | 'teacher'>('teacher');
+  const [importTargetClass, setImportTargetClass] = useState<string>('');
   const [isImportingUsers, setIsImportingUsers] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -85,15 +98,19 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
   const [newClassMajor, setNewClassMajor] = useState('MIPA');
   const [newHomeroom, setNewHomeroom] = useState('Siti Rahmawati, S.Pd');
 
-  // New User Form
+  // New User Form (Teacher from Guru & Siswa tab, Student from Daftar Kelas)
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserRole, setNewUserRole] = useState<'teacher' | 'student'>('student');
+  const [newUserRole, setNewUserRole] = useState<'teacher' | 'student'>('teacher');
   const [newUserNipNisn, setNewUserNipNisn] = useState('');
   const [newUserClass, setNewUserClass] = useState('XII MIPA 1');
+  const [newUserSubject, setNewUserSubject] = useState('');
 
-  // School Anti-Cheat policy settings
+  // School Anti-Cheat policy settings (synced with persisted settings)
   const [policyForm, setPolicyForm] = useState<SystemSettings>(settings);
+  React.useEffect(() => {
+    setPolicyForm(settings);
+  }, [settings]);
 
   // Tenant-scoped filtering so Admin Sekolah only sees their own school data
   const schoolId = currentUser.schoolId || tenant?.id;
@@ -103,6 +120,32 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
   const pendingExams = schoolExams.filter((e) => e.status === 'pending_approval' || !e.approvedByAdmin);
   const approvedExams = schoolExams.filter((e) => e.approvedByAdmin);
+
+  const openAddTeacherModal = () => {
+    setNewUserRole('teacher');
+    setNewUserName('');
+    setNewUserEmail('');
+    setNewUserNipNisn('');
+    setNewUserSubject('');
+    setShowAddUserModal(true);
+  };
+
+  const openAddStudentModal = (targetClassName: string) => {
+    setNewUserRole('student');
+    setNewUserClass(targetClassName);
+    setNewUserName('');
+    setNewUserEmail('');
+    setNewUserNipNisn('');
+    setNewUserSubject('');
+    setShowAddUserModal(true);
+  };
+
+  const openImportModal = (role: 'student' | 'teacher' = 'teacher', targetClassName = '') => {
+    setImportRole(role);
+    setImportTargetClass(role === 'student' ? (targetClassName || schoolClasses[0]?.name || 'XII MIPA 1') : '');
+    setImportError(null);
+    setShowImportModal(true);
+  };
 
   const handleCreateClass = (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,6 +174,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
       role: newUserRole,
       nip: newUserRole === 'teacher' ? newUserNipNisn : undefined,
       nisn: newUserRole === 'student' ? newUserNipNisn : undefined,
+      subject: newUserRole === 'teacher' && newUserSubject.trim() ? newUserSubject.trim() : undefined,
       className: newUserRole === 'student' ? newUserClass : undefined,
       school: currentUser.school,
       schoolId: currentUser.schoolId,
@@ -141,7 +185,15 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
     };
     onAddUser(created);
     setShowAddUserModal(false);
-    setNotification(`Pengguna ${created.name} (${created.role}) berhasil ditambahkan.`);
+    setNewUserName('');
+    setNewUserEmail('');
+    setNewUserNipNisn('');
+    setNewUserSubject('');
+    setNotification(
+      created.role === 'teacher'
+        ? `Akun guru ${created.name} berhasil ditambahkan.`
+        : `Siswa ${created.name} berhasil ditambahkan ke kelas ${created.className}.`
+    );
     setTimeout(() => setNotification(null), 3000);
   };
 
@@ -241,72 +293,190 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1: Approval Ujian yang Diajukan Guru */}
+      {/* TAB 1: Approval Ujian & Progres Monitoring */}
       {activeTab === 'approvals' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Daftar Pengajuan Jadwal Ujian dari Guru ({pendingExams.length} Menunggu Persetujuan)
-            </h3>
-            <span className="text-xs text-slate-500">Ujian hanya dapat diakses siswa setelah disetujui Admin Sekolah</span>
+        <div className="space-y-8">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Daftar Pengajuan Jadwal Ujian dari Guru ({pendingExams.length} Menunggu Persetujuan)
+              </h3>
+              <span className="text-xs text-slate-500">Ujian hanya dapat diakses siswa setelah disetujui Admin Sekolah</span>
+            </div>
+
+            {pendingExams.length === 0 ? (
+              <div className="p-8 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
+                <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto" />
+                <h4 className="font-bold text-sm text-slate-800 dark:text-slate-200">Semua Jadwal Ujian Telah Disetujui</h4>
+                <p className="text-xs text-slate-400">Tidak ada pengajuan jadwal ujian yang tertunda saat ini.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {pendingExams.map((ex) => (
+                  <div key={ex.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-amber-300 dark:border-amber-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
+                        {ex.subject} · {ex.grade} · Guru: {ex.teacherName}
+                      </span>
+                      <span className="text-[10px] font-bold text-amber-600">Menunggu Review</span>
+                    </div>
+
+                    <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs text-slate-500">
+                      <div>Durasi: {ex.durationMinutes} Menit</div>
+                      <div>KKM: {ex.passingScore || 75}</div>
+                      <div>Jumlah Soal: {ex.questions.length} Butir</div>
+                      <div>Token: <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{ex.token}</span></div>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        onClick={() => onApproveExam(ex.id)}
+                        className="flex-1 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Setujui & Aktifkan Ujian</span>
+                      </button>
+                      <button
+                        onClick={() => onRejectExam(ex.id)}
+                        className="px-4 py-2 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-bold cursor-pointer"
+                      >
+                        Tolak
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
-          {pendingExams.length === 0 ? (
-            <div className="p-10 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
-              <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
-              <h4 className="font-bold text-sm text-slate-800 dark:text-slate-200">Semua Jadwal Ujian Telah Disetujui</h4>
-              <p className="text-xs text-slate-400">Tidak ada pengajuan jadwal ujian yang tertunda saat ini.</p>
+          {/* Progres Ujian Berlangsung & Izin Monitoring Guru Mapel */}
+          <div className="space-y-4 pt-4 border-t border-slate-200/80 dark:border-slate-800">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Progres Ujian Berlangsung &amp; Hak Monitoring ({approvedExams.length} Ujian Aktif)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Hak memonitoring seluruh ujian berada pada Admin Sekolah. Centang opsi izin di bawah jika Guru Mapel diperbolehkan memonitoring ujian sesuai mapelnya.
+                </p>
+              </div>
+              {onOpenProctoring && (
+                <button
+                  onClick={onOpenProctoring}
+                  className="px-4 py-2 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0"
+                >
+                  <Eye className="w-3.5 h-3.5 text-teal-400" />
+                  <span>Buka Monitoring Live Sekolah</span>
+                </button>
+              )}
             </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {pendingExams.map((ex) => (
-                <div key={ex.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-amber-300 dark:border-amber-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
-                      {ex.subject} · {ex.grade} · Guru: {ex.teacherName}
-                    </span>
-                    <span className="text-[10px] font-bold text-amber-600">Menunggu Review</span>
-                  </div>
 
-                  <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
+            {approvedExams.length === 0 ? (
+              <div className="p-8 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 text-center space-y-1">
+                <p className="font-bold text-sm text-slate-700 dark:text-slate-200">Belum Ada Ujian Aktif Berlangsung</p>
+                <p className="text-xs text-slate-400">Ujian yang sudah disetujui akan muncul di sini beserta progres dan pengaturan izin monitoring Guru Mapel.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {approvedExams.map((ex) => {
+                  const examAttempts = attempts.filter((a) => a.examId === ex.id);
+                  const targetStudents = schoolUsers.filter(
+                    (u) =>
+                      u.role === 'student' &&
+                      (!ex.targetClasses?.length || ex.targetClasses.includes(u.className || ''))
+                  );
+                  const totalTarget = Math.max(targetStudents.length, ex.enrolledStudentsCount || 0, examAttempts.length);
+                  const progressPct = totalTarget > 0 ? Math.min(100, Math.round((examAttempts.length / totalTarget) * 100)) : 0;
+                  const examViolationsCount = violations.filter((v) => v.examTitle === ex.title).length;
+                  const teacherCanMonitor = Boolean(ex.allowTeacherMonitoring);
 
-                  <div className="grid grid-cols-2 gap-2 text-xs text-slate-500">
-                    <div>Durasi: {ex.durationMinutes} Menit</div>
-                    <div>KKM: {ex.passingScore || 75}</div>
-                    <div>Jumlah Soal: {ex.questions.length} Butir</div>
-                    <div>Token: <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{ex.token}</span></div>
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <button
-                      onClick={() => onApproveExam(ex.id)}
-                      className="flex-1 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                  return (
+                    <div
+                      key={ex.id}
+                      className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3.5 shadow-xs"
                     >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Setujui & Aktifkan Ujian</span>
-                    </button>
-                    <button
-                      onClick={() => onRejectExam(ex.id)}
-                      className="px-4 py-2 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-bold cursor-pointer"
-                    >
-                      Tolak
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
+                          Mapel: {ex.subject} · {ex.grade} {ex.targetClasses?.length ? `(${ex.targetClasses.join(', ')})` : ''}
+                        </span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+                          Berlangsung
+                        </span>
+                      </div>
+
+                      <div>
+                        <h4 className="font-bold text-sm text-slate-900 dark:text-white">{ex.title}</h4>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Guru Mapel: <span className="font-semibold text-slate-600 dark:text-slate-300">{ex.teacherName}</span> · Token:{' '}
+                          <span className="font-mono font-bold text-teal-600">{ex.token}</span>
+                        </p>
+                      </div>
+
+                      {/* Progress Bar */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-500">
+                            Progres Pengumpulan: <strong className="text-slate-800 dark:text-slate-200">{examAttempts.length}</strong> / {totalTarget} Siswa ({progressPct}%)
+                          </span>
+                          <span className={`font-bold ${examViolationsCount > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
+                            {examViolationsCount} Pelanggaran
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-teal-600 rounded-full transition-all"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Admin Sekolah Checkbox to allow Guru Mapel monitoring */}
+                      <label
+                        className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs cursor-pointer transition-colors ${
+                          teacherCanMonitor
+                            ? 'bg-teal-50/70 dark:bg-teal-950/30 border-teal-300 dark:border-teal-800'
+                            : 'bg-slate-50 dark:bg-[#152733] border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={teacherCanMonitor}
+                          onChange={(e) => onToggleExamTeacherMonitoring(ex.id, e.target.checked)}
+                          className="mt-0.5 w-4 h-4 text-teal-600 rounded cursor-pointer"
+                        />
+                        <div className="space-y-0.5">
+                          <span className="font-bold text-slate-800 dark:text-slate-100 block">
+                            Izinkan Guru Mapel memonitoring ujian sesuai mapelnya
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                            {teacherCanMonitor
+                              ? `Diizinkan: Guru mapel ${ex.subject} dapat memantau ujian ini.`
+                              : `Hanya Admin Sekolah: Guru mapel ${ex.subject} tidak memiliki akses monitoring.`}
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
-      {/* TAB 2: Data Master & Kelas */}
+      {/* TAB 2: Data Master & Daftar Kelas (Tambah & Upload Siswa per Kelas) */}
       {activeTab === 'master' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Manajemen Kelas & Rombel</h3>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Daftar Kelas &amp; Manajemen Siswa per Kelas</h3>
+              <p className="text-xs text-slate-400">Tambahkan atau upload data siswa langsung di dalam masing-masing kelas agar otomatis masuk ke rombel yang tepat.</p>
+            </div>
             <button
               onClick={() => setShowAddClassModal(true)}
-              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Tambah Kelas Baru</span>
@@ -314,61 +484,121 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {schoolClasses.map((cls) => (
-              <div key={cls.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
-                    {cls.grade} · {cls.major}
-                  </span>
-                  <span className="text-xs text-slate-400">{cls.academicYear}</span>
+            {schoolClasses.map((cls) => {
+              const registeredInClass = schoolUsers.filter(
+                (u) => u.role === 'student' && (u.className || '').trim().toLowerCase() === cls.name.trim().toLowerCase()
+              ).length;
+
+              return (
+                <div key={cls.id} className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-3 flex flex-col justify-between">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
+                        {cls.grade} · {cls.major}
+                      </span>
+                      <span className="text-xs text-slate-400">{cls.academicYear}</span>
+                    </div>
+                    <h4 className="font-bold text-base text-slate-900 dark:text-white mt-1">{cls.name}</h4>
+                    <p className="text-xs text-slate-500">Wali Kelas: <span className="font-semibold text-slate-700 dark:text-slate-300">{cls.homeroomTeacher}</span></p>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs text-slate-400">
+                      <span>Siswa Terdaftar / Kapasitas:</span>
+                      <span className="font-bold text-teal-600">{registeredInClass} / {cls.studentCount} Siswa</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => openAddStudentModal(cls.name)}
+                        className="py-2 px-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Tambah Siswa</span>
+                      </button>
+                      <button
+                        onClick={() => openImportModal('student', cls.name)}
+                        className="py-2 px-2.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Upload Siswa</span>
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setClassRosterSearch('');
+                        setSelectedClassRoster(cls);
+                      }}
+                      className="w-full py-1.5 px-3 bg-slate-50 dark:bg-[#152733] hover:bg-slate-100 dark:hover:bg-[#1D3342] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Users className="w-3.5 h-3.5 text-teal-600" />
+                      <span>Lihat Daftar Siswa ({registeredInClass})</span>
+                    </button>
+                  </div>
                 </div>
-                <h4 className="font-bold text-base text-slate-900 dark:text-white mt-1">{cls.name}</h4>
-                <p className="text-xs text-slate-500">Wali Kelas: <span className="font-semibold text-slate-700 dark:text-slate-300">{cls.homeroomTeacher}</span></p>
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-400">
-                  <span>Kapasitas Peserta:</span>
-                  <span className="font-bold text-teal-600">{cls.studentCount} Siswa</span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* TAB 3: Manajemen Guru & Siswa + Reset Perangkat */}
+      {/* TAB 3: Manajemen Guru & Siswa (Tambah/Upload khusus Guru, Reset Perangkat & Password semua) */}
       {activeTab === 'users' && (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Direktori Pengguna & Kontrol Perangkat</h3>
-              <p className="text-xs text-slate-400">Reset device binding dan password guru/siswa yang mengalami kendala masuk.</p>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Direktori Guru &amp; Siswa · Tambah / Upload Khusus Guru</h3>
+              <p className="text-xs text-slate-400">
+                Tambah atau upload akun di menu ini khusus untuk <strong className="text-slate-600 dark:text-slate-300">Guru</strong>. Untuk menambah atau mengunggah siswa baru, lakukan langsung di dalam{' '}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('master')}
+                  className="text-teal-600 dark:text-teal-400 font-semibold underline cursor-pointer"
+                >
+                  Daftar Kelas
+                </button>.
+              </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center p-0.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] font-semibold">
+                {(['all', 'teacher', 'student'] as const).map((roleKey) => (
+                  <button
+                    key={roleKey}
+                    type="button"
+                    onClick={() => setUserRoleFilter(roleKey)}
+                    className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                      userRoleFilter === roleKey
+                        ? 'bg-[#1B3644] text-white'
+                        : 'text-slate-500 dark:text-slate-300 hover:text-slate-800'
+                    }`}
+                  >
+                    {roleKey === 'all' ? 'Semua' : roleKey === 'teacher' ? 'Guru' : 'Siswa'}
+                  </button>
+                ))}
+              </div>
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari nama / email..."
-                  className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-52"
+                  placeholder="Cari nama / email / kelas..."
+                  className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-48"
                 />
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setShowImportModal(true)}
-                  className="px-3.5 py-2 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-                >
-                  <Upload className="w-3.5 h-3.5 text-teal-400" />
-                  <span>Upload File Guru / Siswa (PDF/Doc/Excel)</span>
-                </button>
-                <button
-                  onClick={() => setShowAddUserModal(true)}
-                  className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Tambah Akun</span>
-                </button>
-              </div>
+              <button
+                onClick={() => openImportModal('teacher')}
+                className="px-3.5 py-2 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Upload className="w-3.5 h-3.5 text-teal-400" />
+                <span>Upload Data Guru (PDF/Doc/Excel)</span>
+              </button>
+              <button
+                onClick={openAddTeacherModal}
+                className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Tambah Akun Guru</span>
+              </button>
             </div>
           </div>
 
@@ -379,14 +609,27 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                   <tr>
                     <th className="p-3.5">Nama & Email</th>
                     <th className="p-3.5">Peran</th>
-                    <th className="p-3.5">Kelas / NIP</th>
+                    <th className="p-3.5">Kelas / Mapel / NIP</th>
                     <th className="p-3.5">Status Perangkat</th>
                     <th className="p-3.5 text-right">Aksi Admin</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {schoolUsers
-                    .filter((u) => u.name.toLowerCase().includes(search.toLowerCase()) || u.email.toLowerCase().includes(search.toLowerCase()))
+                    .filter((u) => {
+                      if (userRoleFilter === 'teacher' && u.role !== 'teacher') return false;
+                      if (userRoleFilter === 'student' && u.role !== 'student') return false;
+                      const q = search.toLowerCase();
+                      if (!q) return true;
+                      return (
+                        u.name.toLowerCase().includes(q) ||
+                        u.email.toLowerCase().includes(q) ||
+                        (u.className || '').toLowerCase().includes(q) ||
+                        (u.subject || '').toLowerCase().includes(q) ||
+                        (u.nip || '').toLowerCase().includes(q) ||
+                        (u.nisn || '').toLowerCase().includes(q)
+                      );
+                    })
                     .map((u) => (
                       <tr key={u.id} className="hover:bg-slate-50/50 dark:hover:bg-[#162731]">
                         <td className="p-3.5 flex items-center gap-3">
@@ -404,7 +647,9 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                           </span>
                         </td>
                         <td className="p-3.5 text-slate-600 dark:text-slate-300">
-                          {u.className || u.nip || u.nisn || '-'}
+                          {u.role === 'teacher'
+                            ? [u.subject, u.nip].filter(Boolean).join(' · ') || '-'
+                            : u.className || u.nisn || '-'}
                         </td>
                         <td className="p-3.5">
                           {u.deviceRegistered ? (
@@ -442,23 +687,28 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Kebijakan Anti-Nyontek Sekolah */}
+      {/* TAB 4: Kebijakan Anti-Nyontek Sekolah (Semua Peraturan Tersimpan Permanen) */}
       {activeTab === 'anti_cheat' && (
-        <form onSubmit={handleSavePolicy} className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-5 max-w-2xl">
-          <div className="flex items-center gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-            <ShieldAlert className="w-5 h-5 text-teal-600" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Aturan & Batas Keamanan Ujian Sekolah</h3>
+        <form onSubmit={handleSavePolicy} className="bg-white dark:bg-[#1A2E3B] p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-5 max-w-3xl">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-5 h-5 text-teal-600" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Semua Peraturan &amp; Kebijakan Ujian Sekolah</h3>
+            </div>
+            <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+              Tersimpan Permanen
+            </span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div>
-              <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">Batas Pelanggaran Sebelum Dikunci</label>
+              <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">Batas Pelanggaran Sebelum Diskualifikasi</label>
               <input
                 type="number"
                 min={1}
                 max={10}
                 value={policyForm.maxViolationsAllowed}
-                onChange={(e) => setPolicyForm({ ...policyForm, maxViolationsAllowed: Number(e.target.value) })}
+                onChange={(e) => setPolicyForm({ ...policyForm, maxViolationsAllowed: Math.max(1, Number(e.target.value) || 1) })}
                 className="w-full bg-slate-50 dark:bg-[#152733] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 font-bold"
               />
             </div>
@@ -474,6 +724,29 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 <option value="Sedang (Standar)">Sedang (Standar)</option>
                 <option value="Rendah (Fleksibel)">Rendah (Fleksibel)</option>
               </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">Token Ujian Default Sekolah</label>
+              <input
+                type="text"
+                value={policyForm.defaultExamToken}
+                onChange={(e) => setPolicyForm({ ...policyForm, defaultExamToken: e.target.value.toUpperCase() })}
+                placeholder="EXAM-GUARD-2026"
+                className="w-full bg-slate-50 dark:bg-[#152733] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 font-mono font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold mb-1 text-slate-700 dark:text-slate-300">Interval Pemindaian Kamera (Detik)</label>
+              <input
+                type="number"
+                min={1}
+                max={60}
+                value={policyForm.cameraCheckIntervalSeconds}
+                onChange={(e) => setPolicyForm({ ...policyForm, cameraCheckIntervalSeconds: Math.max(1, Number(e.target.value) || 3) })}
+                className="w-full bg-slate-50 dark:bg-[#152733] border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 font-bold"
+              />
             </div>
           </div>
 
@@ -507,6 +780,41 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
               />
               <span>Blokir Aksi Salin (Copy), Tempel (Paste), dan Klik Kanan</span>
             </label>
+
+            <label className="flex items-center gap-2 cursor-pointer text-xs font-medium text-slate-700 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={policyForm.autoSubmitOnTimeout}
+                onChange={(e) => setPolicyForm({ ...policyForm, autoSubmitOnTimeout: e.target.checked })}
+                className="w-4 h-4 text-teal-600 rounded"
+              />
+              <span>Kumpulkan Jawaban Otomatis Saat Waktu Ujian Habis</span>
+            </label>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#152733] border border-slate-200 dark:border-slate-700 space-y-2.5">
+              <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyForm.restrictSchoolWiFi)}
+                  onChange={(e) => setPolicyForm({ ...policyForm, restrictSchoolWiFi: e.target.checked })}
+                  className="w-4 h-4 text-teal-600 rounded"
+                />
+                <span>Batasi Akses Ujian Khusus Jaringan Wi-Fi Sekolah (IP Subnet)</span>
+              </label>
+
+              {policyForm.restrictSchoolWiFi && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-1">Subnet IP Sekolah Diizinkan</label>
+                  <input
+                    type="text"
+                    value={policyForm.allowedIpSubnet || ''}
+                    onChange={(e) => setPolicyForm({ ...policyForm, allowedIpSubnet: e.target.value })}
+                    placeholder="192.168.1.0/24"
+                    className="w-full bg-white dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-xl p-2 font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
@@ -514,48 +822,58 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
               type="submit"
               className="px-5 py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer shadow-xs"
             >
-              Simpan Kebijakan Sekolah
+              Simpan Semua Peraturan Sekolah
             </button>
           </div>
         </form>
       )}
 
       {/* TAB 5: Laporan & Analisis */}
-      {activeTab === 'reports' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Rekapitulasi Nilai & Laporan Pelanggaran</h3>
-              <p className="text-xs text-slate-400">Analisis tingkat kelulusan KKM dan rekap insiden keamanan ujian sekolah.</p>
-            </div>
-            <button
-              onClick={() => setNotification('Laporan rekap nilai berhasil diekspor ke file Excel (.xlsx)!')}
-              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Ekspor ke Excel / PDF</span>
-            </button>
-          </div>
+      {activeTab === 'reports' && (() => {
+        const avgScore =
+          attempts.length > 0
+            ? (attempts.reduce((acc, a) => acc + (a.score || 0), 0) / attempts.length).toFixed(1)
+            : '0.0';
+        const passedCount = attempts.filter((a) => (a.score || 0) >= 75 && a.status !== 'disqualified').length;
+        const passRate = attempts.length > 0 ? ((passedCount / attempts.length) * 100).toFixed(1) : '0.0';
+        const remedialNeed = Math.max(0, attempts.length - passedCount);
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
-              <span className="text-xs text-slate-400">Rata-rata Nilai Sekolah</span>
-              <p className="text-2xl font-bold text-slate-900 dark:text-white">84.5 / 100</p>
-              <span className="text-[10px] text-emerald-600 font-bold">↑ 3.2% dari ujian sebelumnya</span>
+        return (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Rekapitulasi Nilai &amp; Laporan Pelanggaran</h3>
+                <p className="text-xs text-slate-400">Analisis tingkat kelulusan KKM dan rekap insiden keamanan ujian sekolah.</p>
+              </div>
+              <button
+                onClick={() => setNotification('Laporan rekap nilai siap diunduh melalui menu Nilai & Hasil Ujian.')}
+                className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Ekspor Laporan</span>
+              </button>
             </div>
-            <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
-              <span className="text-xs text-slate-400">Tingkat Kelulusan KKM</span>
-              <p className="text-2xl font-bold text-emerald-600">92.4%</p>
-              <span className="text-[10px] text-slate-400">3 Siswa memerlukan remedial</span>
-            </div>
-            <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
-              <span className="text-xs text-slate-400">Total Insiden Pelanggaran</span>
-              <p className="text-2xl font-bold text-amber-600">{violations.length}</p>
-              <span className="text-[10px] text-slate-400">Tercatat dalam audit log</span>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
+                <span className="text-xs text-slate-400">Rata-rata Nilai Sekolah</span>
+                <p className="text-2xl font-bold text-slate-900 dark:text-white">{avgScore} / 100</p>
+                <span className="text-[10px] text-teal-600 font-bold">Dari {attempts.length} pengerjaan ujian</span>
+              </div>
+              <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
+                <span className="text-xs text-slate-400">Tingkat Kelulusan KKM</span>
+                <p className="text-2xl font-bold text-emerald-600">{passRate}%</p>
+                <span className="text-[10px] text-slate-400">{remedialNeed} Siswa memerlukan remedial</span>
+              </div>
+              <div className="p-5 bg-white dark:bg-[#1A2E3B] rounded-2xl border border-slate-200/80 dark:border-slate-800 space-y-1">
+                <span className="text-xs text-slate-400">Total Insiden Pelanggaran</span>
+                <p className="text-2xl font-bold text-amber-600">{violations.length}</p>
+                <span className="text-[10px] text-slate-400">Tercatat dalam audit log</span>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Modal Tambah Kelas */}
       {showAddClassModal && (
@@ -615,11 +933,29 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
         </div>
       )}
 
-      {/* Modal Tambah Akun Guru / Siswa */}
+      {/* Modal Tambah Akun Guru (dari Guru & Siswa) atau Siswa (dari Daftar Kelas) */}
       {showAddUserModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
-            <h3 className="font-bold text-sm text-slate-900 dark:text-white">Tambah Akun Pengguna Baru</h3>
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                {newUserRole === 'teacher' ? 'Tambah Akun Guru Baru' : `Tambah Siswa ke Kelas ${newUserClass}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddUserModal(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-3 py-2 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
+              {newUserRole === 'teacher'
+                ? 'Peran Akun: Guru Mapel (Password default: guru123)'
+                : `Kelas Tujuan: ${newUserClass} · Peran: Siswa (Password default: siswa123)`}
+            </div>
+
             <form onSubmit={handleCreateUser} className="space-y-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">Nama Lengkap</label>
@@ -628,7 +964,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                   required
                   value={newUserName}
                   onChange={(e) => setNewUserName(e.target.value)}
-                  placeholder="cth: Dra. Nur Hidayah"
+                  placeholder={newUserRole === 'teacher' ? 'cth: Dra. Nur Hidayah' : 'cth: Ahmad Fauzi'}
                   className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
                 />
               </div>
@@ -639,63 +975,190 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                   required
                   value={newUserEmail}
                   onChange={(e) => setNewUserEmail(e.target.value)}
-                  placeholder="cth: nur@sekolah.sch.id"
+                  placeholder={newUserRole === 'teacher' ? 'cth: nur@sekolah.sch.id' : 'cth: ahmad.fauzi@siswa.sch.id'}
                   className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block font-semibold mb-1">{newUserRole === 'teacher' ? 'NIP' : 'NISN'}</label>
+                <input
+                  type="text"
+                  required
+                  value={newUserNipNisn}
+                  onChange={(e) => setNewUserNipNisn(e.target.value)}
+                  placeholder={newUserRole === 'teacher' ? 'cth: 198204152010012004' : 'cth: 0074512890'}
+                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
+                />
+              </div>
+              {newUserRole === 'teacher' && (
                 <div>
-                  <label className="block font-semibold mb-1">Peran</label>
-                  <select
-                    value={newUserRole}
-                    onChange={(e) => setNewUserRole(e.target.value as any)}
-                    className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
-                  >
-                    <option value="student">Siswa</option>
-                    <option value="teacher">Guru</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-semibold mb-1">{newUserRole === 'teacher' ? 'NIP' : 'NISN'}</label>
+                  <label className="block font-semibold mb-1">Mata Pelajaran Diampu (Guru Mapel)</label>
                   <input
                     type="text"
-                    required
-                    value={newUserNipNisn}
-                    onChange={(e) => setNewUserNipNisn(e.target.value)}
+                    value={newUserSubject}
+                    onChange={(e) => setNewUserSubject(e.target.value)}
+                    placeholder="cth: Matematika Peminatan"
                     className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
                   />
-                </div>
-              </div>
-              {newUserRole === 'student' && (
-                <div>
-                  <label className="block font-semibold mb-1">Kelas</label>
-                  <select
-                    value={newUserClass}
-                    onChange={(e) => setNewUserClass(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
-                  >
-                    {masterClasses.map((cls) => (
-                      <option key={cls.id} value={cls.name}>{cls.name}</option>
-                    ))}
-                  </select>
                 </div>
               )}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setShowAddUserModal(false)} className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg cursor-pointer">Batal</button>
-                <button type="submit" className="px-4 py-1.5 bg-teal-600 text-white rounded-lg font-bold cursor-pointer">Daftarkan Akun</button>
+                <button type="submit" className="px-4 py-1.5 bg-teal-600 text-white rounded-lg font-bold cursor-pointer">
+                  {newUserRole === 'teacher' ? 'Daftarkan Guru' : 'Daftarkan Siswa'}
+                </button>
               </div>
             </form>
           </div>
         </div>
       )}
 
-      {/* Modal Upload & Import File Guru / Siswa (PDF, Doc, Excel) */}
+      {/* Modal Daftar Siswa per Kelas (Langsung di Tab Daftar Kelas) */}
+      {selectedClassRoster && (() => {
+        const classStudents = schoolUsers.filter(
+          (u) =>
+            u.role === 'student' &&
+            (u.className || '').trim().toLowerCase() === selectedClassRoster.name.trim().toLowerCase()
+        );
+        const filteredClassStudents = classStudents.filter((u) => {
+          const q = classRosterSearch.toLowerCase();
+          if (!q) return true;
+          return (
+            u.name.toLowerCase().includes(q) ||
+            u.email.toLowerCase().includes(q) ||
+            (u.nisn || '').toLowerCase().includes(q)
+          );
+        });
+
+        return (
+          <div className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+              <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">
+                    {selectedClassRoster.grade} · {selectedClassRoster.major} · {selectedClassRoster.academicYear}
+                  </span>
+                  <h3 className="font-bold text-base text-slate-900 dark:text-white mt-1">
+                    Daftar Siswa Kelas {selectedClassRoster.name} ({classStudents.length} Siswa)
+                  </h3>
+                  <p className="text-xs text-slate-400">Wali Kelas: {selectedClassRoster.homeroomTeacher}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => openAddStudentModal(selectedClassRoster.name)}
+                    className="px-3 py-1.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tambah Siswa</span>
+                  </button>
+                  <button
+                    onClick={() => openImportModal('student', selectedClassRoster.name)}
+                    className="px-3 py-1.5 bg-[#1B3644] hover:bg-[#132833] text-white rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-teal-400" />
+                    <span>Upload Siswa</span>
+                  </button>
+                  <button
+                    onClick={() => setSelectedClassRoster(null)}
+                    className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-5 py-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#152733]/50 flex items-center justify-between gap-2">
+                <div className="relative flex-1 max-w-xs">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={classRosterSearch}
+                    onChange={(e) => setClassRosterSearch(e.target.value)}
+                    placeholder="Cari nama / NISN / email siswa..."
+                    className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
+                  />
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  Menampilkan {filteredClassStudents.length} dari {classStudents.length} siswa
+                </span>
+              </div>
+
+              <div className="overflow-y-auto flex-1">
+                {filteredClassStudents.length === 0 ? (
+                  <div className="p-10 text-center space-y-2">
+                    <Users className="w-8 h-8 text-slate-300 mx-auto" />
+                    <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                      {classStudents.length === 0 ? `Belum Ada Siswa di Kelas ${selectedClassRoster.name}` : 'Siswa tidak ditemukan'}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Klik &ldquo;Tambah Siswa&rdquo; atau &ldquo;Upload Siswa&rdquo; di atas untuk memasukkan peserta ujian ke kelas ini.
+                    </p>
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-[#152733] border-b border-slate-200 dark:border-slate-700 text-slate-500 font-bold uppercase tracking-wider sticky top-0">
+                      <tr>
+                        <th className="p-3">Siswa</th>
+                        <th className="p-3">NISN</th>
+                        <th className="p-3">Perangkat</th>
+                        <th className="p-3 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {filteredClassStudents.map((stu) => (
+                        <tr key={stu.id} className="hover:bg-slate-50/50 dark:hover:bg-[#162731]">
+                          <td className="p-3">
+                            <p className="font-bold text-slate-900 dark:text-white">{stu.name}</p>
+                            <p className="text-[11px] text-slate-400">{stu.email}</p>
+                          </td>
+                          <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{stu.nisn || '-'}</td>
+                          <td className="p-3">
+                            {stu.deviceRegistered ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-600 font-semibold text-[11px]">
+                                <Lock className="w-3 h-3" /> Terikat
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-amber-600 font-semibold text-[11px]">
+                                <Unlock className="w-3 h-3" /> Belum Terikat
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 text-right space-x-1.5">
+                            {stu.deviceRegistered && (
+                              <button
+                                onClick={() => handleResetDevice(stu)}
+                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg text-[11px] font-semibold cursor-pointer"
+                              >
+                                Reset Device
+                              </button>
+                            )}
+                            <button
+                              onClick={() => handleResetPassword(stu)}
+                              className="px-2 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-300 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              Reset Password
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal Upload & Import File Khusus Guru (Tab Guru & Siswa) atau Khusus Siswa per Kelas (Tab Daftar Kelas) */}
       {showImportModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
               <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Upload Data Roster (PDF / Doc / Excel / CSV)
+                {importRole === 'teacher'
+                  ? 'Upload Data Guru (PDF / Doc / Excel / CSV)'
+                  : `Upload Data Siswa Kelas ${importTargetClass}`}
               </h3>
               <button
                 onClick={() => {
@@ -717,22 +1180,24 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 </div>
               )}
 
-              <div>
-                <label className="block font-semibold mb-1">Target Peran Pengguna</label>
-                <select
-                  id="import-role-select"
-                  defaultValue="student"
-                  disabled={isImportingUsers}
-                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2 font-medium disabled:opacity-60"
-                >
-                  <option value="student">Siswa (Otomatis ekstrak Nama, NISN, Kelas, Email)</option>
-                  <option value="teacher">Guru (Otomatis ekstrak Nama, NIP, Email)</option>
-                </select>
+              <div className="p-3 rounded-xl bg-teal-50/80 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 space-y-1">
+                <p className="font-bold text-teal-800 dark:text-teal-200">
+                  {importRole === 'teacher'
+                    ? 'Target Import: Akun Guru Mapel'
+                    : `Target Import: Siswa Kelas ${importTargetClass}`}
+                </p>
+                <p className="text-[11px] text-teal-700 dark:text-teal-300">
+                  {importRole === 'teacher'
+                    ? 'AI akan mengekstrak Nama, NIP, Mata Pelajaran, dan Email lalu mendaftarkannya sebagai Guru.'
+                    : `Seluruh siswa yang diunggah dari file akan langsung terdaftar ke kelas "${importTargetClass}".`}
+                </p>
               </div>
 
               <div
                 onClick={() => {
                   if (isImportingUsers) return;
+                  const resolvedTargetClass = importRole === 'student' ? importTargetClass.trim() : '';
+
                   const fileInput = document.createElement('input');
                   fileInput.type = 'file';
                   fileInput.accept = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt';
@@ -743,7 +1208,6 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                       setImportError(`File "${file.name}" kosong (0 byte). Silakan pilih file yang berisi data.`);
                       return;
                     }
-                    const roleSelect = (document.getElementById('import-role-select') as HTMLSelectElement)?.value || 'student';
 
                     setImportError(null);
                     setIsImportingUsers(true);
@@ -764,24 +1228,36 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                             fileBase64: base64,
                             fileName: file.name,
                             mimeType: file.type || '',
-                            role: roleSelect
+                            role: importRole,
+                            targetClassName: resolvedTargetClass || undefined
                           })
                         });
-                        const data = await res.json();
+                        const data = await safeParseResponseJson(res);
                         if (!res.ok || !data.success) {
                           throw new Error(data.error || 'Gagal membaca file roster.');
                         }
-                        const importedUsers: User[] = data.users || [];
-                        importedUsers.forEach((u) => {
-                          onAddUser({
-                            ...u,
-                            school: currentUser.school,
-                            schoolId: currentUser.schoolId
-                          });
-                        });
+                        const importedUsers: User[] = (data.users || []).map((u: User) => ({
+                          ...u,
+                          role: importRole,
+                          className:
+                            importRole === 'student'
+                              ? resolvedTargetClass || u.className || 'XII MIPA 1'
+                              : undefined,
+                          school: currentUser.school,
+                          schoolId: currentUser.schoolId
+                        }));
+                        if (onAddUsersBulk) {
+                          onAddUsersBulk(importedUsers);
+                        } else {
+                          importedUsers.forEach((u) => onAddUser(u));
+                        }
                         setShowImportModal(false);
                         setImportError(null);
-                        setNotification(`Berhasil mengimpor ${importedUsers.length} akun ${roleSelect === 'teacher' ? 'Guru' : 'Siswa'} dari file ${file.name}!`);
+                        setNotification(
+                          importRole === 'student' && resolvedTargetClass
+                            ? `Berhasil mengimpor ${importedUsers.length} siswa langsung ke kelas ${resolvedTargetClass}!`
+                            : `Berhasil mengimpor ${importedUsers.length} akun Guru dari file ${file.name}!`
+                        );
                       } catch (err: any) {
                         const msg = err.message || 'Gagal memproses file roster.';
                         setImportError(msg);
@@ -804,7 +1280,11 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 <p className="font-bold text-slate-800 dark:text-slate-100">
                   {isImportingUsers ? 'Sedang membaca & mengekstrak data file...' : 'Klik untuk Pilih File (PDF, Word, Excel, CSV)'}
                 </p>
-                <p className="text-[11px] text-slate-400">AI akan otomatis membaca nama, NIP/NISN, kelas, dan email.</p>
+                <p className="text-[11px] text-slate-400">
+                  {importRole === 'student'
+                    ? `AI akan mengekstrak nama, NISN, dan email lalu menempatkan siswa ke kelas ${importTargetClass}.`
+                    : 'AI akan otomatis membaca nama, NIP, mata pelajaran, dan email guru.'}
+                </p>
               </div>
             </div>
           </div>

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Cpu, Plus, FileText, Sparkles, CheckCircle, AlertCircle, Trash2, Edit3, Shield } from 'lucide-react';
 import { Exam, Question } from '../types';
+import { safeParseResponseJson } from '../utils/safeFetchJson';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -39,7 +40,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ exams, onAdd
           questionTypes: ['multiple_choice', 'essay', 'true_false']
         })
       });
-      const data = await response.json();
+      const data = await safeParseResponseJson(response);
       if (data.success) {
         setGeneratedQuestions(data.questions);
         setSuccessMsg(`Berhasil menghasilkan ${data.questions.length} soal ujian berkualitas tinggi dengan Gemini AI!`);

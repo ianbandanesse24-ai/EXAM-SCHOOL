@@ -6,8 +6,11 @@ import {
   Exam,
   ExamAttempt,
   RemedialSession,
-  AuditLog
+  AuditLog,
+  SystemSettings,
+  ViolationLog
 } from '../types';
+import { safeParseResponseJson } from '../utils/safeFetchJson';
 
 export interface SupabaseConfig {
   url: string;
@@ -22,6 +25,39 @@ export interface SupabaseSyncStatus {
 }
 
 const STORAGE_KEY = 'examguard_supabase_config_v1';
+const APP_STATE_STORAGE_KEY = 'examguard_app_state_v1';
+
+export interface PersistedAppState {
+  tenants?: SchoolTenant[];
+  users?: User[];
+  masterClasses?: MasterClass[];
+  questions?: Question[];
+  exams?: Exam[];
+  attempts?: ExamAttempt[];
+  violations?: ViolationLog[];
+  remedials?: RemedialSession[];
+  auditLogs?: AuditLog[];
+  settings?: SystemSettings;
+}
+
+export function loadPersistedAppState(): PersistedAppState | null {
+  try {
+    const raw = localStorage.getItem(APP_STATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistedAppState(state: PersistedAppState): void {
+  try {
+    localStorage.setItem(APP_STATE_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors cleanly
+  }
+}
 
 export const SUPABASE_SQL_SCHEMA = `-- Supabase PostgreSQL Schema for Anti-Cheat School Exam Platform
 -- Jalankan skrip ini pada menu SQL Editor di Dashboard Supabase Anda
@@ -57,6 +93,7 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('developer', 'school_admin', 'teacher', 'student')),
   nip TEXT,
   nisn TEXT,
+  subject TEXT,
   class_name TEXT,
   school TEXT,
   phone TEXT,
@@ -84,10 +121,13 @@ CREATE TABLE IF NOT EXISTS questions (
   school_id TEXT,
   type TEXT NOT NULL,
   question TEXT NOT NULL,
+  rich_html TEXT,
   options JSONB,
+  option_images JSONB,
+  option_rich_html JSONB,
   correct_answer TEXT NOT NULL,
   explanation TEXT,
-  points INTEGER DEFAULT 10,
+  points NUMERIC(6,2) DEFAULT 10,
   subject TEXT,
   topic TEXT,
   grade TEXT,
@@ -98,6 +138,9 @@ CREATE TABLE IF NOT EXISTS questions (
   package_variant TEXT,
   image_url TEXT,
   image_caption TEXT,
+  needs_review BOOLEAN DEFAULT FALSE,
+  review_reasons JSONB,
+  cropped_area_image_url TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -123,6 +166,7 @@ CREATE TABLE IF NOT EXISTS exams (
   shuffle_options BOOLEAN DEFAULT TRUE,
   package_type TEXT,
   approved_by_admin BOOLEAN DEFAULT FALSE,
+  allow_teacher_monitoring BOOLEAN DEFAULT FALSE,
   allow_review_after_exam BOOLEAN DEFAULT TRUE,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -169,6 +213,32 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS school_settings (
+  id TEXT PRIMARY KEY,
+  school_id TEXT,
+  max_violations_allowed INTEGER DEFAULT 3,
+  require_camera BOOLEAN DEFAULT TRUE,
+  require_fullscreen BOOLEAN DEFAULT TRUE,
+  prevent_copy_paste BOOLEAN DEFAULT TRUE,
+  auto_submit_on_timeout BOOLEAN DEFAULT TRUE,
+  anti_cheat_sensitivity TEXT DEFAULT 'Tinggi (Ketat)',
+  default_exam_token TEXT DEFAULT 'EXAM-GUARD-2026',
+  camera_check_interval_seconds INTEGER DEFAULT 3,
+  restrict_school_wifi BOOLEAN DEFAULT FALSE,
+  allowed_ip_subnet TEXT DEFAULT '192.168.1.0/24',
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS subject TEXT;
+ALTER TABLE exams ADD COLUMN IF NOT EXISTS allow_teacher_monitoring BOOLEAN DEFAULT FALSE;
+ALTER TABLE questions ALTER COLUMN points TYPE NUMERIC(6,2);
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS rich_html TEXT;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS option_images JSONB;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS option_rich_html JSONB;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS needs_review BOOLEAN DEFAULT FALSE;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS review_reasons JSONB;
+ALTER TABLE questions ADD COLUMN IF NOT EXISTS cropped_area_image_url TEXT;
+
 -- Nonaktifkan RLS sementara atau atur policy akses agar sinkronisasi via Anon Key berjalan lancar
 ALTER TABLE tenants DISABLE ROW LEVEL SECURITY;
 ALTER TABLE users DISABLE ROW LEVEL SECURITY;
@@ -177,7 +247,8 @@ ALTER TABLE questions DISABLE ROW LEVEL SECURITY;
 ALTER TABLE exams DISABLE ROW LEVEL SECURITY;
 ALTER TABLE exam_attempts DISABLE ROW LEVEL SECURITY;
 ALTER TABLE remedial_sessions DISABLE ROW LEVEL SECURITY;
-ALTER TABLE audit_logs DISABLE ROW LEVEL SECURITY;`;
+ALTER TABLE audit_logs DISABLE ROW LEVEL SECURITY;
+ALTER TABLE school_settings DISABLE ROW LEVEL SECURITY;`;
 
 export function loadSavedSupabaseConfig(): SupabaseConfig {
   try {
@@ -246,10 +317,12 @@ async function supabaseFetch(
   if (!res.ok) {
     let errDetail = `${res.status} ${res.statusText}`;
     try {
-      const errJson = await res.json();
+      const errJson = await safeParseResponseJson(res);
       errDetail = errJson.message || errJson.hint || errJson.error || errDetail;
-    } catch {
-      // ignore parse failure
+    } catch (parseErr: any) {
+      if (parseErr?.message) {
+        errDetail = parseErr.message;
+      }
     }
     if (res.status === 404 || /relation .* does not exist/i.test(errDetail) || /Could not find the table/i.test(errDetail)) {
       throw new Error(
@@ -262,8 +335,7 @@ async function supabaseFetch(
     throw new Error(errDetail);
   }
 
-  const text = await res.text();
-  return text ? JSON.parse(text) : null;
+  return await safeParseResponseJson(res);
 }
 
 export async function testSupabaseConnection(config: SupabaseConfig): Promise<void> {
@@ -323,6 +395,7 @@ const userToRow = (u: User) => ({
   role: u.role,
   nip: u.nip || null,
   nisn: u.nisn || null,
+  subject: u.subject || null,
   class_name: u.className || null,
   school: u.school || null,
   phone: u.phone || null,
@@ -340,6 +413,7 @@ const rowToUser = (r: any): User => ({
   role: r.role,
   nip: r.nip || undefined,
   nisn: r.nisn || undefined,
+  subject: r.subject || undefined,
   className: r.class_name || undefined,
   school: r.school || undefined,
   phone: r.phone || undefined,
@@ -376,10 +450,13 @@ const questionToRow = (q: Question, schoolId?: string) => ({
   school_id: schoolId || null,
   type: q.type,
   question: q.question,
+  rich_html: q.richHtml || null,
   options: q.options || null,
+  option_images: q.optionImages || null,
+  option_rich_html: q.optionRichHtml || null,
   correct_answer: q.correctAnswer,
   explanation: q.explanation || '',
-  points: q.points || 10,
+  points: Number.isFinite(Number(q.points)) ? Math.round(Number(q.points) * 100) / 100 : 10,
   subject: q.subject || null,
   topic: q.topic || null,
   grade: q.grade || null,
@@ -389,17 +466,23 @@ const questionToRow = (q: Question, schoolId?: string) => ({
   rubric_criteria: q.rubricCriteria || null,
   package_variant: q.packageVariant || null,
   image_url: q.imageUrl || null,
-  image_caption: q.imageCaption || null
+  image_caption: q.imageCaption || null,
+  needs_review: q.needsReview ?? false,
+  review_reasons: q.reviewReasons || null,
+  cropped_area_image_url: q.croppedAreaImageUrl || null
 });
 
 const rowToQuestion = (r: any): Question => ({
   id: r.id,
   type: r.type,
   question: r.question,
+  richHtml: r.rich_html || undefined,
   options: Array.isArray(r.options) ? r.options : undefined,
+  optionImages: Array.isArray(r.option_images) ? r.option_images : undefined,
+  optionRichHtml: Array.isArray(r.option_rich_html) ? r.option_rich_html : undefined,
   correctAnswer: r.correct_answer,
   explanation: r.explanation || '',
-  points: Number(r.points) || 10,
+  points: Number.isFinite(Number(r.points)) ? Math.round(Number(r.points) * 100) / 100 : 10,
   subject: r.subject || undefined,
   topic: r.topic || undefined,
   grade: r.grade || undefined,
@@ -409,7 +492,10 @@ const rowToQuestion = (r: any): Question => ({
   rubricCriteria: Array.isArray(r.rubric_criteria) ? r.rubric_criteria : undefined,
   packageVariant: r.package_variant || undefined,
   imageUrl: r.image_url || undefined,
-  imageCaption: r.image_caption || undefined
+  imageCaption: r.image_caption || undefined,
+  needsReview: Boolean(r.needs_review),
+  reviewReasons: Array.isArray(r.review_reasons) ? r.review_reasons : undefined,
+  croppedAreaImageUrl: r.cropped_area_image_url || undefined
 });
 
 const examToRow = (e: Exam) => ({
@@ -434,6 +520,7 @@ const examToRow = (e: Exam) => ({
   shuffle_options: e.shuffleOptions ?? true,
   package_type: e.packageType || 'Paket A & B',
   approved_by_admin: e.approvedByAdmin ?? false,
+  allow_teacher_monitoring: e.allowTeacherMonitoring ?? false,
   allow_review_after_exam: e.allowReviewAfterExam ?? true
 });
 
@@ -459,6 +546,7 @@ const rowToExam = (r: any): Exam => ({
   shuffleOptions: r.shuffle_options ?? true,
   packageType: r.package_type || 'Paket A & B',
   approvedByAdmin: r.approved_by_admin ?? false,
+  allowTeacherMonitoring: r.allow_teacher_monitoring ?? false,
   allowReviewAfterExam: r.allow_review_after_exam ?? true
 });
 
@@ -540,6 +628,35 @@ const rowToAudit = (r: any): AuditLog => ({
   details: r.details
 });
 
+const settingsToRow = (s: SystemSettings, schoolId?: string) => ({
+  id: schoolId ? `settings-${schoolId}` : 'default',
+  school_id: schoolId || null,
+  max_violations_allowed: Number(s.maxViolationsAllowed) || 3,
+  require_camera: s.requireCamera ?? true,
+  require_fullscreen: s.requireFullscreen ?? true,
+  prevent_copy_paste: s.preventCopyPaste ?? true,
+  auto_submit_on_timeout: s.autoSubmitOnTimeout ?? true,
+  anti_cheat_sensitivity: s.antiCheatSensitivity || 'Tinggi (Ketat)',
+  default_exam_token: s.defaultExamToken || 'EXAM-GUARD-2026',
+  camera_check_interval_seconds: Number(s.cameraCheckIntervalSeconds) || 3,
+  restrict_school_wifi: s.restrictSchoolWiFi ?? false,
+  allowed_ip_subnet: s.allowedIpSubnet || '192.168.1.0/24',
+  updated_at: new Date().toISOString()
+});
+
+const rowToSettings = (r: any): SystemSettings => ({
+  maxViolationsAllowed: Number(r.max_violations_allowed) || 3,
+  requireCamera: r.require_camera ?? true,
+  requireFullscreen: r.require_fullscreen ?? true,
+  preventCopyPaste: r.prevent_copy_paste ?? true,
+  autoSubmitOnTimeout: r.auto_submit_on_timeout ?? true,
+  antiCheatSensitivity: r.anti_cheat_sensitivity || 'Tinggi (Ketat)',
+  defaultExamToken: r.default_exam_token || 'EXAM-GUARD-2026',
+  cameraCheckIntervalSeconds: Number(r.camera_check_interval_seconds) || 3,
+  restrictSchoolWiFi: r.restrict_school_wifi ?? false,
+  allowedIpSubnet: r.allowed_ip_subnet || '192.168.1.0/24'
+});
+
 // ===================== SYNC OPERATIONS =====================
 export async function upsertSupabaseRows(
   config: SupabaseConfig,
@@ -547,13 +664,40 @@ export async function upsertSupabaseRows(
   rows: Record<string, any>[]
 ): Promise<void> {
   if (!rows.length) return;
-  await supabaseFetch(config, `${table}?on_conflict=id`, {
-    method: 'POST',
-    headers: {
-      Prefer: 'resolution=merge-duplicates,return=minimal'
-    },
-    body: JSON.stringify(rows)
-  });
+  try {
+    await supabaseFetch(config, `${table}?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      },
+      body: JSON.stringify(rows)
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (/Could not find the '(subject|allow_teacher_monitoring|rich_html|option_images|option_rich_html|needs_review|review_reasons|cropped_area_image_url)' column/i.test(msg)) {
+      const sanitizedRows = rows.map((row) => {
+        const copy = { ...row };
+        delete copy.subject;
+        delete copy.allow_teacher_monitoring;
+        delete copy.rich_html;
+        delete copy.option_images;
+        delete copy.option_rich_html;
+        delete copy.needs_review;
+        delete copy.review_reasons;
+        delete copy.cropped_area_image_url;
+        return copy;
+      });
+      await supabaseFetch(config, `${table}?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          Prefer: 'resolution=merge-duplicates,return=minimal'
+        },
+        body: JSON.stringify(sanitizedRows)
+      });
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function deleteSupabaseRow(
@@ -576,6 +720,7 @@ export interface FullAppPayload {
   attempts: ExamAttempt[];
   remedials: RemedialSession[];
   auditLogs: AuditLog[];
+  settings?: SystemSettings;
 }
 
 export async function pullAllFromSupabase(config: SupabaseConfig): Promise<FullAppPayload> {
@@ -587,7 +732,8 @@ export async function pullAllFromSupabase(config: SupabaseConfig): Promise<FullA
     rawExams,
     rawAttempts,
     rawRemedials,
-    rawAudits
+    rawAudits,
+    rawSettings
   ] = await Promise.all([
     supabaseFetch(config, 'tenants?select=*&order=created_at.desc'),
     supabaseFetch(config, 'users?select=*&order=created_at.desc'),
@@ -596,18 +742,20 @@ export async function pullAllFromSupabase(config: SupabaseConfig): Promise<FullA
     supabaseFetch(config, 'exams?select=*&order=created_at.desc'),
     supabaseFetch(config, 'exam_attempts?select=*&order=created_at.desc'),
     supabaseFetch(config, 'remedial_sessions?select=*&order=created_at.desc'),
-    supabaseFetch(config, 'audit_logs?select=*&order=created_at.desc&limit=100')
+    supabaseFetch(config, 'audit_logs?select=*&order=created_at.desc&limit=100'),
+    supabaseFetch(config, 'school_settings?select=*&limit=1').catch(() => null)
   ]);
 
   return {
-    tenants: (rawTenants || []).map(rowToTenant),
-    users: (rawUsers || []).map(rowToUser),
-    masterClasses: (rawClasses || []).map(rowToClass),
-    questions: (rawQuestions || []).map(rowToQuestion),
-    exams: (rawExams || []).map(rowToExam),
-    attempts: (rawAttempts || []).map(rowToAttempt),
-    remedials: (rawRemedials || []).map(rowToRemedial),
-    auditLogs: (rawAudits || []).map(rowToAudit)
+    tenants: (Array.isArray(rawTenants) ? rawTenants : []).map(rowToTenant),
+    users: (Array.isArray(rawUsers) ? rawUsers : []).map(rowToUser),
+    masterClasses: (Array.isArray(rawClasses) ? rawClasses : []).map(rowToClass),
+    questions: (Array.isArray(rawQuestions) ? rawQuestions : []).map(rowToQuestion),
+    exams: (Array.isArray(rawExams) ? rawExams : []).map(rowToExam),
+    attempts: (Array.isArray(rawAttempts) ? rawAttempts : []).map(rowToAttempt),
+    remedials: (Array.isArray(rawRemedials) ? rawRemedials : []).map(rowToRemedial),
+    auditLogs: (Array.isArray(rawAudits) ? rawAudits : []).map(rowToAudit),
+    settings: Array.isArray(rawSettings) && rawSettings[0] ? rowToSettings(rawSettings[0]) : undefined
   };
 }
 
@@ -627,6 +775,13 @@ export async function pushAllToSupabase(
   await upsertSupabaseRows(config, 'exam_attempts', data.attempts.map(attemptToRow));
   await upsertSupabaseRows(config, 'remedial_sessions', data.remedials.map(remedialToRow));
   await upsertSupabaseRows(config, 'audit_logs', data.auditLogs.map(auditToRow));
+  if (data.settings) {
+    try {
+      await upsertSupabaseRows(config, 'school_settings', [settingsToRow(data.settings)]);
+    } catch {
+      // Ignore if school_settings table has not yet been created in an older Supabase SQL setup
+    }
+  }
 }
 
 export const syncMappers = {
@@ -637,5 +792,6 @@ export const syncMappers = {
   examToRow,
   attemptToRow,
   remedialToRow,
-  auditToRow
+  auditToRow,
+  settingsToRow
 };

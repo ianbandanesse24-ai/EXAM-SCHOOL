@@ -4,11 +4,18 @@ import { ExamAttempt } from '../types';
 
 interface ExamResultsProps {
   attempt: ExamAttempt;
+  passingScore?: number;
   onBackToDashboard: () => void;
 }
 
-export const ExamResults: React.FC<ExamResultsProps> = ({ attempt, onBackToDashboard }) => {
-  const isPassed = (attempt.score || 0) >= 75;
+const formatScoreValue = (val?: number): string => {
+  const n = Number(val ?? 0);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, '');
+};
+
+export const ExamResults: React.FC<ExamResultsProps> = ({ attempt, passingScore = 75, onBackToDashboard }) => {
+  const isPassed = (attempt.score || 0) >= passingScore;
 
   return (
     <div className="max-w-3xl mx-auto space-y-6 animate-fadeIn py-6">
@@ -57,7 +64,7 @@ export const ExamResults: React.FC<ExamResultsProps> = ({ attempt, onBackToDashb
           <div>
             <p className="text-[11px] font-semibold text-slate-400 uppercase">Nilai Akhir</p>
             <h3 className="text-4xl font-extrabold text-teal-600 dark:text-teal-400 mt-1 tabular-nums">
-              {attempt.score} <span className="text-sm font-medium text-slate-400">/ {attempt.maxScore}</span>
+              {formatScoreValue(attempt.score)} <span className="text-sm font-medium text-slate-400">/ {formatScoreValue(attempt.maxScore)}</span>
             </h3>
           </div>
           <div className="h-10 w-px bg-slate-200 dark:bg-slate-700"></div>

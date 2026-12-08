@@ -6,3 +6,61 @@
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
 }
+
+@layer components {
+  .exam-rich-content p {
+    margin-bottom: 0.5rem;
+    line-height: 1.65;
+  }
+  .exam-rich-content p:last-child {
+    margin-bottom: 0;
+  }
+  .exam-rich-content .exam-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.75rem 0;
+    font-size: 0.875rem;
+    overflow-x: auto;
+    display: block;
+  }
+  .exam-rich-content table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 0.75rem 0;
+  }
+  .exam-rich-content th,
+  .exam-rich-content td {
+    border: 1px solid rgba(148, 163, 184, 0.55);
+    padding: 0.45rem 0.65rem;
+    vertical-align: middle;
+    text-align: left;
+  }
+  .dark .exam-rich-content th,
+  .dark .exam-rich-content td {
+    border-color: rgba(148, 163, 184, 0.35);
+  }
+  .exam-rich-content th {
+    font-weight: 700;
+    background-color: rgba(148, 163, 184, 0.14);
+  }
+  .exam-rich-content img,
+  .exam-rich-content .exam-inline-img {
+    max-width: 100%;
+    max-height: 18rem;
+    border-radius: 0.5rem;
+    background: #ffffff;
+    padding: 0.25rem;
+    margin: 0.35rem 0;
+    display: inline-block;
+    cursor: zoom-in;
+    object-fit: contain;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+  }
+  .rtl-arabic,
+  [dir="rtl"] {
+    direction: rtl;
+    unicode-bidi: isolate;
+    font-family: 'Amiri', 'Noto Naskh Arabic', 'Scheherazade New', Tahoma, serif;
+    line-height: 1.9;
+  }
+}

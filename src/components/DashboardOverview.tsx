@@ -439,6 +439,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
       </div>
 
       {/* QUICK ACTIONS BAR: Start Exam or AI Question Generator */}
+      {activeExam && (
       <div className="bg-gradient-to-r from-[#1B3644] to-[#2B546B] text-white p-6 rounded-2xl shadow-md flex flex-col md:flex-row items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
@@ -471,6 +472,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 };

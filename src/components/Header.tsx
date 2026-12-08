@@ -4,6 +4,7 @@ import { User as UserType, UserRole, AppNotification } from '../types';
 
 interface HeaderProps {
   currentUser: UserType;
+  users?: UserType[];
   onSwitchRole: (role: UserRole) => void;
   isDarkMode: boolean;
   onToggleDarkMode: () => void;
@@ -17,6 +18,7 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({
   currentUser,
+  users = [],
   onSwitchRole,
   isDarkMode,
   onToggleDarkMode,
@@ -32,11 +34,18 @@ export const Header: React.FC<HeaderProps> = ({
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const roles: { role: UserRole; label: string; icon: any }[] = [
-    { role: 'developer', label: 'Developer (Ian Bandanesse)', icon: Shield },
-    { role: 'school_admin', label: 'Admin Sekolah (Sutanto)', icon: User },
-    { role: 'teacher', label: 'Guru (Siti Rahmawati)', icon: BookOpen },
-    { role: 'student', label: 'Siswa (Grace Stanley)', icon: GraduationCap },
+  const findRoleUser = (role: UserRole) => {
+    if (role !== 'developer' && currentUser.schoolId) {
+      return users.find((u) => u.role === role && u.schoolId === currentUser.schoolId) || users.find((u) => u.role === role);
+    }
+    return users.find((u) => u.role === role);
+  };
+
+  const roles: { role: UserRole; title: string; icon: any }[] = [
+    { role: 'developer', title: 'Developer', icon: Shield },
+    { role: 'school_admin', title: 'Admin Sekolah', icon: User },
+    { role: 'teacher', title: 'Guru', icon: BookOpen },
+    { role: 'student', title: 'Siswa', icon: GraduationCap },
   ];
 
   const firstName = currentUser.name.split(' ')[0] || 'User';
@@ -149,31 +158,37 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {showRoleMenu && (
-            <div className="absolute right-0 mt-3 w-56 bg-white dark:bg-[#1E3340] rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 py-2 z-50">
+            <div className="absolute right-0 mt-3 w-64 bg-white dark:bg-[#1E3340] rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 py-2 z-50">
               <div className="px-3 py-1.5 border-b border-slate-100 dark:border-slate-700 text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                Ganti Peran Pengguna (Demo)
+                Ganti Peran Pengguna
               </div>
               {roles.map((r) => {
                 const Icon = r.icon;
                 const isSelected = currentUser.role === r.role;
+                const matched = findRoleUser(r.role);
+                const label = matched ? `${r.title} (${matched.name.split(',')[0]})` : `${r.title} (Belum ada akun)`;
                 return (
                   <button
                     key={r.role}
+                    disabled={!matched}
                     onClick={() => {
+                      if (!matched) return;
                       onSwitchRole(r.role);
                       setShowRoleMenu(false);
                     }}
                     className={`w-full flex items-center justify-between px-3 py-2 text-xs transition-colors ${
-                      isSelected
-                        ? 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 font-bold'
-                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50'
+                      !matched
+                        ? 'text-slate-400 opacity-60 cursor-not-allowed'
+                        : isSelected
+                        ? 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 font-bold cursor-pointer'
+                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/50 cursor-pointer'
                     }`}
                   >
-                    <div className="flex items-center gap-2">
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{r.label}</span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{label}</span>
                     </div>
-                    {isSelected && <Check className="w-3.5 h-3.5 text-teal-600" />}
+                    {isSelected && <Check className="w-3.5 h-3.5 text-teal-600 shrink-0" />}
                   </button>
                 );
               })}

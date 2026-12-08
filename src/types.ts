@@ -13,6 +13,7 @@ export interface User {
   status?: 'active' | 'inactive';
   nip?: string; // For developer, school admin, teacher
   nisn?: string; // For students
+  subject?: string; // For subject teachers (Guru Mapel)
   password?: string;
   deviceRegistered?: string; // Device binding identifier
 }
@@ -23,9 +24,13 @@ export type CognitiveLevel = 'C1 (Mengingat)' | 'C2 (Memahami)' | 'C3 (Menerapka
 
 export interface Question {
   id: string;
+  number?: number;
   type: QuestionType;
   question: string;
+  richHtml?: string; // Sanitized HTML preserving exact document order, merged-cell tables, RTL Arabic, & inline images
   options?: string[];
+  optionImages?: (string | null)[]; // Embedded/cropped images inside options A-E
+  optionRichHtml?: (string | null)[]; // Optional rich HTML/tables/RTL inside options A-E
   correctAnswer: string;
   explanation: string;
   points: number;
@@ -37,8 +42,16 @@ export interface Question {
   approvedByTeacher?: boolean;
   rubricCriteria?: string[]; // For essay grading
   packageVariant?: 'A' | 'B' | 'C' | 'Semua';
-  imageUrl?: string; // Uploaded image or AI-generated educational diagram
+  imageUrl?: string; // Uploaded image, extracted Word/PDF image, or generated chart
   imageCaption?: string;
+  needsIllustration?: boolean;
+  illustrationHint?: string;
+  chartPythonCode?: string;
+  needsReview?: boolean; // True when OCR/formula/key/options need teacher verification
+  reviewReasons?: string[];
+  croppedAreaImageUrl?: string; // Cropped question region image from scan/PDF fallback
+  sourceOrder?: number;
+  sourceFormat?: 'docx' | 'doc' | 'pdf_text' | 'pdf_scan' | 'manual';
 }
 
 export interface Exam {
@@ -62,6 +75,7 @@ export interface Exam {
   shuffleOptions?: boolean;
   packageType?: 'Tunggal' | 'Paket A & B' | 'Paket Acak';
   approvedByAdmin?: boolean;
+  allowTeacherMonitoring?: boolean; // Guru mapel hanya bisa memonitoring ujian sesuai mapel jika dicentang Admin Sekolah
   allowReviewAfterExam?: boolean; // Siswa boleh lihat pembahasan setelah ujian selesai
   schoolId?: string;
 }
@@ -76,6 +90,9 @@ export interface ExamAttempt {
   startTime: string;
   endTime?: string;
   answers: Record<string, string>; // questionId -> answer
+  flagged?: Record<string, boolean>;
+  currentQuestionIndex?: number;
+  timeLeftSeconds?: number;
   score?: number;
   maxScore: number;
   violations: ViolationLog[];

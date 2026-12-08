@@ -3,10 +3,13 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import dotenv from "dotenv";
 import * as XLSX from "xlsx";
 import mammoth from "mammoth";
+import { parseWordDocumentBuffer, isZipBuffer, isLegacyDocBuffer } from "./server/docQuestionParser";
+import { parsePdfQuestionsMultimodal } from "./server/pdfQuestionParser";
+import { generateWordQuestionTemplateBuffer } from "./server/wordTemplate";
 
 dotenv.config();
 
@@ -15,7 +18,83 @@ const __dirname = path.dirname(__filename);
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "25mb" }));
+  app.use(express.json({ limit: "60mb" }));
+
+  // Persistent non-destructive server-side JSON storage for registered schools, policies, users, exams, etc.
+  const DATA_DIR = path.join(__dirname, "data");
+  const STATE_FILE_PATH = path.join(DATA_DIR, "app-state.json");
+
+  const ensureDataDir = async () => {
+    try {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+    } catch {
+      // ignore if exists
+    }
+  };
+
+  const readPersistedDiskState = async (): Promise<Record<string, any> | null> => {
+    try {
+      const raw = await fs.promises.readFile(STATE_FILE_PATH, "utf8");
+      if (!raw.trim()) return null;
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+
+  const mergeByIdNonDestructive = (existingArr: any[], incomingArr: any[]): any[] => {
+    const map = new Map<string, any>();
+    for (const item of Array.isArray(existingArr) ? existingArr : []) {
+      if (item && item.id) map.set(String(item.id), item);
+    }
+    for (const item of Array.isArray(incomingArr) ? incomingArr : []) {
+      if (item && item.id) {
+        const prev = map.get(String(item.id));
+        map.set(String(item.id), prev ? { ...prev, ...item } : item);
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  const writePersistedDiskState = async (incoming: Record<string, any>): Promise<Record<string, any>> => {
+    await ensureDataDir();
+    const existing = (await readPersistedDiskState()) || {};
+
+    const arrayKeys = [
+      "tenants",
+      "users",
+      "masterClasses",
+      "questions",
+      "exams",
+      "attempts",
+      "violations",
+      "remedials",
+      "auditLogs",
+    ];
+
+    const merged: Record<string, any> = { ...existing };
+
+    for (const key of arrayKeys) {
+      if (Array.isArray(incoming[key])) {
+        merged[key] = mergeByIdNonDestructive(existing[key] || [], incoming[key]);
+      }
+    }
+
+    if (incoming.settings && typeof incoming.settings === "object") {
+      merged.settings = { ...(existing.settings || {}), ...incoming.settings };
+    }
+
+    if (incoming.aiPolicy && typeof incoming.aiPolicy === "object") {
+      merged.aiPolicy = { ...(existing.aiPolicy || {}), ...incoming.aiPolicy };
+    }
+
+    merged.updatedAt = new Date().toISOString();
+
+    const tmpPath = `${STATE_FILE_PATH}.tmp`;
+    await fs.promises.writeFile(tmpPath, JSON.stringify(merged, null, 2), "utf8");
+    await fs.promises.rename(tmpPath, STATE_FILE_PATH);
+    return merged;
+  };
 
   // Create Gemini AI client directly from server Secrets (process.env.GEMINI_API_KEY)
   const getGeminiClient = () => {
@@ -103,13 +182,769 @@ async function startServer() {
     return [...utf16Runs, ...asciiRuns].join("\n").slice(0, 60000).trim();
   };
 
-  // API endpoint for generating exam questions using Gemini AI
+  // Runtime Context Caching & Code Execution Configuration & Metrics (persisted in app-state.json)
+  let contextCachingConfig = {
+    enabled: true,
+    defaultTtlSeconds: 3600, // 1 hour default TTL
+    aiRateLimitRpm: 120,
+    codeExecutionEnabled: true,
+  };
+
+  const initialDiskState = await readPersistedDiskState();
+  if (initialDiskState?.aiPolicy) {
+    if (typeof initialDiskState.aiPolicy.enabled === "boolean") {
+      contextCachingConfig.enabled = initialDiskState.aiPolicy.enabled;
+    }
+    if (Number.isFinite(Number(initialDiskState.aiPolicy.defaultTtlSeconds))) {
+      contextCachingConfig.defaultTtlSeconds = Number(initialDiskState.aiPolicy.defaultTtlSeconds);
+    }
+    if (Number.isFinite(Number(initialDiskState.aiPolicy.aiRateLimitRpm))) {
+      contextCachingConfig.aiRateLimitRpm = Number(initialDiskState.aiPolicy.aiRateLimitRpm);
+    }
+    if (typeof initialDiskState.aiPolicy.codeExecutionEnabled === "boolean") {
+      contextCachingConfig.codeExecutionEnabled = initialDiskState.aiPolicy.codeExecutionEnabled;
+    }
+  }
+
+  let contextCacheStats = {
+    cacheHits: 0,
+    cachedTokensSaved: 0,
+    cachesCreated: 0,
+    lastHitAt: null as string | null,
+  };
+
+  let codeExecutionStats = {
+    executionsCount: 0,
+    successfulOutputs: 0,
+    lastExecutedAt: null as string | null,
+  };
+
+  const extractCodeExecutionParts = (response: any) => {
+    const parts = response?.candidates?.[0]?.content?.parts || [];
+    const executableCodes: Array<{ language: string; code: string }> = [];
+    const executionResults: Array<{ outcome: string; output: string }> = [];
+    const generatedImages: Array<{ mimeType: string; dataUrl: string }> = [];
+
+    for (const part of parts) {
+      if (part?.executableCode?.code) {
+        executableCodes.push({
+          language: String(part.executableCode.language || "PYTHON"),
+          code: String(part.executableCode.code),
+        });
+      }
+      if (part?.codeExecutionResult) {
+        executionResults.push({
+          outcome: String(part.codeExecutionResult.outcome || "OUTCOME_OK"),
+          output: String(part.codeExecutionResult.output || ""),
+        });
+      }
+      if (part?.inlineData?.data && String(part.inlineData.mimeType || "").startsWith("image/")) {
+        const mime = String(part.inlineData.mimeType);
+        generatedImages.push({
+          mimeType: mime,
+          dataUrl: `data:${mime};base64,${part.inlineData.data}`,
+        });
+      }
+    }
+
+    if (executableCodes.length > 0 || executionResults.length > 0 || generatedImages.length > 0) {
+      codeExecutionStats.executionsCount += Math.max(1, executableCodes.length);
+      codeExecutionStats.successfulOutputs += executionResults.filter(
+        (r) => r.outcome === "OUTCOME_OK" || !/ERR/i.test(r.outcome)
+      ).length;
+      codeExecutionStats.lastExecutedAt = new Date().toISOString();
+    }
+
+    return { executableCodes, executionResults, generatedImages };
+  };
+
+  const recordCacheUsage = (usageMetadata: any) => {
+    const cachedTokens = Number(usageMetadata?.cachedContentTokenCount || 0);
+    if (cachedTokens > 0) {
+      contextCacheStats.cacheHits += 1;
+      contextCacheStats.cachedTokensSaved += cachedTokens;
+      contextCacheStats.lastHitAt = new Date().toISOString();
+    }
+    return cachedTokens;
+  };
+
+  // High-availability Gemini model fallback priority list.
+  // Prioritizes gemini-flash-latest and gemini-3.5-flash which provide generous quotas and high stability,
+  // followed by lite and previous stable models.
+  const CANDIDATE_GEMINI_MODELS = [
+    "gemini-flash-latest",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-hydrogen",
+  ];
+
+  const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const safeParseJson = (rawText: string, fallback: any = []): any => {
+    if (!rawText || !rawText.trim()) return fallback;
+    let text = rawText.trim();
+    if (text.startsWith("```")) {
+      text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      const firstBracket = text.indexOf("[");
+      const lastBracket = text.lastIndexOf("]");
+      if (firstBracket !== -1 && lastBracket > firstBracket) {
+        try {
+          return JSON.parse(text.slice(firstBracket, lastBracket + 1));
+        } catch {}
+      }
+      const firstBrace = text.indexOf("{");
+      const lastBrace = text.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        try {
+          return JSON.parse(text.slice(firstBrace, lastBrace + 1));
+        } catch {}
+      }
+      // Attempt repair for truncated JSON array of objects
+      if (text.startsWith("[")) {
+        const lastObjectClose = text.lastIndexOf("}");
+        if (lastObjectClose > 0) {
+          try {
+            return JSON.parse(text.slice(0, lastObjectClose + 1) + "\n]");
+          } catch {}
+        }
+      }
+      return fallback;
+    }
+  };
+
+  const formatGeminiErrorMessage = (error: any): string => {
+    const rawMsg = String(error?.message || error || "");
+    const status = error?.status || error?.statusCode;
+    const is429 = status === 429 || /RESOURCE_EXHAUSTED|quota|rate-limit|exceeded your current quota|429/i.test(rawMsg);
+    const is503 = status === 503 || /503|high demand|overloaded|spikes in demand/i.test(rawMsg);
+
+    if (is503) {
+      return "Layanan Gemini AI saat ini sedang mengalami lonjakan beban trafik sementara (503 High Demand). Sistem telah mencoba mengalihkan ke model cadangan. Silakan coba kembali sesaat lagi.";
+    }
+
+    if (is429) {
+      if (/cached.*storage.*token.*limit|TotalCachedContentStorageTokensPerModelFreeTier/i.test(rawMsg)) {
+        return "Kuota penyimpanan Context Caching Gemini pada paket Free Tier telah terlampaui (limit 0 token). Sistem otomatis memproses naskah langsung tanpa cache.";
+      }
+      const retryMatch = rawMsg.match(/retry in\s*([0-9a-zA-Z\.]+)/i);
+      const retryInfo = retryMatch ? ` Silakan coba lagi dalam ${retryMatch[1]}.` : "";
+      return `Batas kuota harian Gemini (Free Tier) sedang tercapai (429 Resource Exhausted).${retryInfo} Sistem telah mencoba model alternatif otomatis. Jika seluruh kuota habis, silakan gunakan API Key dengan billing aktif di Google AI Studio atau tunggu reset kuota harian.`;
+    }
+
+    if (/API_KEY|unauthorized|permission/i.test(rawMsg)) {
+      return "GEMINI_API_KEY belum dikonfigurasi atau tidak memiliki izin akses. Periksa Secrets di Google AI Studio.";
+    }
+
+    if (/model.*not found|unsupported/i.test(rawMsg)) {
+      return "Model Gemini yang diminta tidak tersedia di akun atau region saat ini.";
+    }
+
+    return rawMsg || "Terjadi kendala saat menghubungi layanan Gemini AI.";
+  };
+
+  const withTimeout = <T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timeout after ${timeoutMs}ms waiting for ${label}`));
+      }, timeoutMs);
+      promise
+        .then((val) => {
+          clearTimeout(timer);
+          resolve(val);
+        })
+        .catch((err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+    });
+
+  const generateContentWithModelFallback = async ({
+    ai,
+    contents,
+    config,
+    candidateModels = CANDIDATE_GEMINI_MODELS,
+    preferredModel,
+    timeoutMs = 45000,
+  }: {
+    ai: GoogleGenAI;
+    contents: any;
+    config?: any;
+    candidateModels?: string[];
+    preferredModel?: string;
+    timeoutMs?: number;
+  }): Promise<{ response: any; modelUsed: string }> => {
+    const modelsToTry: string[] = [];
+    if (preferredModel && candidateModels.includes(preferredModel)) {
+      modelsToTry.push(preferredModel);
+    }
+    for (const m of candidateModels) {
+      if (!modelsToTry.includes(m)) {
+        modelsToTry.push(m);
+      }
+    }
+
+    let lastError: any = null;
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const model = modelsToTry[i];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model,
+              contents,
+              config,
+            }),
+            timeoutMs,
+            model
+          );
+          return { response, modelUsed: model };
+        } catch (err: any) {
+          lastError = err;
+          const errMsg = String(err?.message || err);
+          const is503 = err?.status === 503 || /503|high demand|overloaded|spikes in demand/i.test(errMsg);
+
+          // If transient 503 and first attempt on this model, wait briefly and retry
+          if (is503 && attempt === 0) {
+            console.info(`[Gemini Fallback] Model "${model}" mengalami lonjakan demand (503). Mencoba ulang dalam 800ms...`);
+            await waitMs(800);
+            continue;
+          }
+
+          // If thinkingConfig unsupported, retry without thinkingConfig
+          if (config?.thinkingConfig && /thinking|unsupported|invalid/i.test(errMsg)) {
+            try {
+              const { thinkingConfig, ...cleanConfig } = config;
+              const response = await withTimeout(
+                ai.models.generateContent({
+                  model,
+                  contents,
+                  config: cleanConfig,
+                }),
+                timeoutMs,
+                `${model} (no thinking)`
+              );
+              return { response, modelUsed: model };
+            } catch (err2: any) {
+              lastError = err2;
+            }
+          }
+
+          console.info(`[Gemini Fallback] Model "${model}" dialihkan (${err?.status || errMsg.slice(0, 80)}). Mencoba model cadangan: ${modelsToTry.slice(i + 1).join(", ") || "tidak ada"}`);
+          break;
+        }
+      }
+    }
+
+    throw lastError || new Error("Semua model Gemini cadangan tidak dapat diakses saat ini.");
+  };
+
+  const formatCacheItem = (c: any) => ({
+    name: c.name || "",
+    displayName: c.displayName || c.name || "Context Cache",
+    model: c.model || "gemini-3.5-flash",
+    createTime: c.createTime || null,
+    updateTime: c.updateTime || null,
+    expireTime: c.expireTime || null,
+    totalTokenCount: Number(c.usageMetadata?.totalTokenCount || 0),
+  });
+
+  // List active Gemini Context Caches & AI Engine configuration
+  app.get("/api/gemini/caches", async (_req, res) => {
+    try {
+      const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+      if (!apiKey) {
+        return res.json({
+          success: true,
+          geminiConfigured: false,
+          config: contextCachingConfig,
+          stats: contextCacheStats,
+          codeExecutionStats,
+          caches: [],
+        });
+      }
+
+      const ai = getGeminiClient();
+      const pager = await ai.caches.list({ config: { pageSize: 20 } });
+      const items = (pager?.page || []).map(formatCacheItem);
+
+      res.json({
+        success: true,
+        geminiConfigured: true,
+        config: contextCachingConfig,
+        stats: contextCacheStats,
+        codeExecutionStats,
+        caches: items,
+      });
+    } catch (error: any) {
+      console.error("List Gemini caches error:", error);
+      res.status(500).json({
+        success: false,
+        config: contextCachingConfig,
+        stats: contextCacheStats,
+        codeExecutionStats,
+        caches: [],
+        error: formatGeminiErrorMessage(error),
+      });
+    }
+  });
+
+  // Toggle Context Caching / Code Execution feature, TTL, or RPM limit (persisted to disk)
+  app.post("/api/gemini/caches/config", async (req, res) => {
+    const { enabled, defaultTtlSeconds, aiRateLimitRpm, codeExecutionEnabled } = req.body || {};
+    if (typeof enabled === "boolean") {
+      contextCachingConfig.enabled = enabled;
+    }
+    if (typeof codeExecutionEnabled === "boolean") {
+      contextCachingConfig.codeExecutionEnabled = codeExecutionEnabled;
+    }
+    if (defaultTtlSeconds !== undefined) {
+      const ttl = Number(defaultTtlSeconds);
+      if (Number.isFinite(ttl)) {
+        contextCachingConfig.defaultTtlSeconds = Math.max(300, Math.min(86400, Math.round(ttl)));
+      }
+    }
+    if (aiRateLimitRpm !== undefined) {
+      const rpm = Number(aiRateLimitRpm);
+      if (Number.isFinite(rpm) && rpm > 0) {
+        contextCachingConfig.aiRateLimitRpm = Math.round(rpm);
+      }
+    }
+    try {
+      await writePersistedDiskState({ aiPolicy: contextCachingConfig });
+    } catch (err) {
+      console.warn("Failed persisting aiPolicy:", err);
+    }
+    res.json({
+      success: true,
+      config: contextCachingConfig,
+      stats: contextCacheStats,
+      codeExecutionStats,
+    });
+  });
+
+  // Create an explicit Gemini Context Cache from uploaded PDF/Doc/Excel or reference curriculum text
+  app.post("/api/gemini/caches", async (req, res) => {
+    try {
+      if (!contextCachingConfig.enabled) {
+        return res.status(400).json({
+          success: false,
+          error: "Fitur Context Caching sedang dinonaktifkan di pengaturan Developer.",
+        });
+      }
+
+      const { displayName, subject, grade, textContent, fileBase64, fileName, mimeType, ttlSeconds } = req.body || {};
+      const ttl = Math.max(300, Math.min(86400, Math.round(Number(ttlSeconds) || contextCachingConfig.defaultTtlSeconds)));
+      const ai = getGeminiClient();
+
+      let cacheContents: any[] = [];
+      let label = String(displayName || fileName || `Materi ${subject || "Ujian"} ${grade || ""}`).trim();
+
+      if (fileBase64 && typeof fileBase64 === "string") {
+        const { mimeFromUri, base64: cleanBase64, buffer: fileBuffer } = extractBase64Payload(fileBase64);
+        if (!cleanBase64 || fileBuffer.length === 0) {
+          return res.status(400).json({ success: false, error: "File materi yang diunggah kosong." });
+        }
+        const ext = path.extname(String(fileName || "")).toLowerCase();
+        const resolvedMime = (mimeType || mimeFromUri || "").toLowerCase();
+
+        if (ext === ".pdf" || isPdfBuffer(fileBuffer) || resolvedMime === "application/pdf") {
+          if (!isPdfBuffer(fileBuffer)) {
+            return res.status(400).json({ success: false, error: "File PDF tidak valid." });
+          }
+          cacheContents.push({
+            inlineData: { mimeType: "application/pdf", data: cleanBase64 },
+          });
+        } else if ([".xlsx", ".xls", ".xlsm", ".csv", ".ods"].includes(ext) || resolvedMime.includes("spreadsheet") || resolvedMime.includes("excel") || resolvedMime === "text/csv") {
+          const wb = XLSX.read(fileBuffer, { type: "buffer" });
+          const text = wb.SheetNames.map((s) => `=== ${s} ===\n${XLSX.utils.sheet_to_csv(wb.Sheets[s], { blankrows: false })}`).join("\n\n").trim();
+          cacheContents.push({ text: text.slice(0, 400000) });
+        } else if (ext === ".docx" || resolvedMime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
+          const docRes = await mammoth.extractRawText({ buffer: fileBuffer });
+          cacheContents.push({ text: (docRes.value || "").trim().slice(0, 400000) });
+        } else {
+          cacheContents.push({ text: fileBuffer.toString("utf8").trim().slice(0, 400000) });
+        }
+      }
+
+      if (textContent && typeof textContent === "string" && textContent.trim()) {
+        cacheContents.push({ text: textContent.trim().slice(0, 400000) });
+      }
+
+      if (cacheContents.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "Sediakan teks silabus/materi referensi atau unggah file PDF/dokumen untuk di-cache.",
+        });
+      }
+
+      const systemInstruction = `Anda adalah sistem penyusun soal ujian sekolah Indonesia untuk mata pelajaran "${subject || "Umum"}" kelas "${grade || "SMA"}". Gunakan konteks materi referensi yang di-cache ini secara akurat untuk mengekstrak soal, menyusun soal HOTS, menentukan bobot poin, dan membuat ilustrasi diagram SVG.`;
+
+      const created = await ai.caches.create({
+        model: "gemini-3.5-flash",
+        config: {
+          displayName: label.slice(0, 120),
+          systemInstruction,
+          contents: cacheContents,
+          ttl: `${ttl}s`,
+        },
+      });
+
+      contextCacheStats.cachesCreated += 1;
+
+      res.json({
+        success: true,
+        cache: formatCacheItem(created),
+      });
+    } catch (error: any) {
+      console.error("Create Gemini context cache error:", error);
+      const rawMsg = String(error?.message || "");
+      const friendlyMsg = /TotalCachedContentStorageTokensPerModelFreeTier|limit=0/i.test(rawMsg)
+        ? "Akun Google AI Studio Anda saat ini menggunakan Free Tier yang memiliki kuota limit penyimpanan cache 0 token. Naskah tetap dapat diunggah dan langsung diproses per permintaan tanpa kendala."
+        : /too small|minimum|token/i.test(rawMsg)
+        ? "Ukuran konten terlalu kecil untuk explicit Context Caching Gemini (minimal sekitar 1.024–2.048 token atau dokumen materi yang lebih panjang)."
+        : formatGeminiErrorMessage(error);
+      res.status(400).json({
+        success: false,
+        error: friendlyMsg,
+      });
+    }
+  });
+
+  // Update TTL of an active Context Cache
+  app.patch("/api/gemini/caches/ttl", async (req, res) => {
+    try {
+      const { name, ttlSeconds } = req.body || {};
+      if (!name) {
+        return res.status(400).json({ success: false, error: "Nama resource cache wajib diisi." });
+      }
+      const ttl = Math.max(300, Math.min(86400, Math.round(Number(ttlSeconds) || contextCachingConfig.defaultTtlSeconds)));
+      const ai = getGeminiClient();
+      const updated = await ai.caches.update({
+        name: String(name),
+        config: { ttl: `${ttl}s` },
+      });
+      res.json({ success: true, cache: formatCacheItem(updated) });
+    } catch (error: any) {
+      console.error("Update Gemini cache TTL error:", error);
+      res.status(500).json({ success: false, error: formatGeminiErrorMessage(error) });
+    }
+  });
+
+  // Delete an active Context Cache
+  app.delete("/api/gemini/caches", async (req, res) => {
+    try {
+      const name = String(req.body?.name || req.query?.name || "").trim();
+      if (!name) {
+        return res.status(400).json({ success: false, error: "Nama resource cache wajib diisi." });
+      }
+      const ai = getGeminiClient();
+      await ai.caches.delete({ name });
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Delete Gemini cache error:", error);
+      res.status(500).json({ success: false, error: formatGeminiErrorMessage(error) });
+    }
+  });
+
+  // Dedicated Gemini Code Execution endpoint (runs Python sandbox to solve/verify calculations & logic)
+  app.post("/api/gemini/code-execution", async (req, res) => {
+    try {
+      if (!contextCachingConfig.codeExecutionEnabled) {
+        return res.status(400).json({
+          success: false,
+          error: "Fitur Code Execution sedang dinonaktifkan di pengaturan Developer.",
+        });
+      }
+
+      const { prompt, questionText, options, subject, grade, cachedContentName } = req.body || {};
+      const inputPrompt = String(prompt || questionText || "").trim();
+      if (!inputPrompt) {
+        return res.status(400).json({
+          success: false,
+          error: "Masukkan soal atau instruksi perhitungan yang ingin dijalankan via Code Execution.",
+        });
+      }
+
+      const ai = getGeminiClient();
+      const useCache = Boolean(contextCachingConfig.enabled && cachedContentName);
+      const fullPrompt = questionText
+        ? `Verifikasi perhitungan dan kunci jawaban soal ujian berikut menggunakan Python Code Execution:
+Mata Pelajaran: ${subject || "Umum"} (${grade || "SMA"})
+Soal: """${String(questionText).trim()}"""
+${Array.isArray(options) && options.length > 0 ? `Pilihan Jawaban:\n${options.map((o: string, i: number) => `${String.fromCharCode(65 + i)}. ${o}`).join("\n")}` : ""}
+
+Instruksi:
+1. Tulis dan jalankan kode Python untuk menghitung serta memverifikasi jawaban yang paling akurat.
+2. Jelaskan langkah penyelesaian secara singkat dalam Bahasa Indonesia dan nyatakan jawaban akhirnya.`
+        : `Selesaikan dan verifikasi perhitungan atau analisis berikut menggunakan Python Code Execution dalam Bahasa Indonesia:
+
+${inputPrompt}`;
+
+      const execConfig: any = {
+        tools: [{ codeExecution: {} }],
+      };
+      if (useCache) {
+        execConfig.cachedContent = String(cachedContentName);
+      } else {
+        execConfig.systemInstruction =
+          "Anda adalah asisten verifikator soal dan komputasi sains/matematika sekolah Indonesia. Gunakan tool Python codeExecution untuk membuktikan dan menghitung hasil secara eksak, lalu jelaskan hasilnya dalam Bahasa Indonesia.";
+      }
+
+      const { response, modelUsed } = await generateContentWithModelFallback({
+        ai,
+        contents: fullPrompt,
+        config: execConfig,
+      });
+
+      recordCacheUsage(response.usageMetadata);
+      const { executableCodes, executionResults, generatedImages } = extractCodeExecutionParts(response);
+
+      res.json({
+        success: true,
+        modelUsed,
+        answer: (response.text || "").trim(),
+        executableCodes,
+        executionResults,
+        generatedImages,
+        stats: codeExecutionStats,
+      });
+    } catch (error: any) {
+      console.error("Gemini Code Execution error:", error);
+      res.status(500).json({
+        success: false,
+        error: formatGeminiErrorMessage(error),
+      });
+    }
+  });
+
+  // Reusable helper: Generate accurate question charts via Python (matplotlib) inside Gemini Code Execution,
+  // with SVG fallback if matplotlib PNG output is unavailable or Code Execution is disabled.
+  const generateQuestionGraphicWithMatplotlib = async (
+    ai: GoogleGenAI,
+    params: {
+      questionText: string;
+      options?: string[];
+      correctAnswer?: string;
+      explanation?: string;
+      subject?: string;
+      topic?: string;
+      hint?: string;
+      cachedContentName?: string;
+      useMatplotlib?: boolean;
+    }
+  ): Promise<{
+    imageUrl: string;
+    caption: string;
+    method: "matplotlib_code_execution" | "svg";
+    pythonCode?: string;
+    executionOutput?: string;
+  }> => {
+    const {
+      questionText,
+      options,
+      correctAnswer,
+      explanation,
+      subject,
+      topic,
+      hint,
+      cachedContentName,
+      useMatplotlib = true,
+    } = params;
+
+    const useCache = Boolean(contextCachingConfig.enabled && cachedContentName);
+    const tryMatplotlib = Boolean(useMatplotlib && contextCachingConfig.codeExecutionEnabled);
+
+    if (tryMatplotlib) {
+      const matplotlibPrompt = `Buatlah grafik atau diagram edukatif yang sangat akurat menggunakan Python (matplotlib + numpy) via tool Code Execution untuk mendampingi soal ujian sekolah berikut.
+
+Mata Pelajaran: ${subject || "Umum"}
+Topik: ${topic || "-"}
+Teks Soal: """${questionText.trim()}"""
+${Array.isArray(options) && options.length > 0 ? `Pilihan Jawaban (HANYA untuk referensi konsistensi skala, DILARANG ditampilkan):\n${options.map((o, i) => `- ${o}`).join("\n")}` : ""}
+${correctAnswer ? `Kunci Jawaban Internal (HANYA untuk memastikan titik data/kurva cocok dengan soal & jawaban, JANGAN BOCORKAN): ${correctAnswer}` : ""}
+${explanation ? `Konteks Pembahasan Internal (JANGAN BOCORKAN ke grafik): ${explanation}` : ""}
+${hint ? `Petunjuk Spesifikasi Grafik: ${hint}` : ""}
+
+KETENTUAN WAJIB PYTHON (MATPLOTLIB):
+1. HITUNG seluruh titik data, koordinat, kurva, statistik, atau relasi geometri langsung dari kode Python (gunakan numpy/math, jangan mengarang koordinat).
+2. WAJIB beri JUDUL grafik yang deskriptif dan jelas menggunakan plt.title(..., fontsize=12, fontweight="bold", pad=12).
+3. WAJIB beri LABEL SUMBU X dan SUMBU Y beserta SATUANNYA menggunakan plt.xlabel(...) dan plt.ylabel(...), misalnya "Waktu t (s)", "Kecepatan v (m/s)", "Sumbu x (satuan)", "Frekuensi (siswa)", dll.
+4. WAJIB aktifkan GRID yang rapi menggunakan plt.grid(True, linestyle="--", alpha=0.55) (atau sumbu kartesius lengkap dengan tick angka yang terbaca).
+5. Gunakan tema cerah berlatar putih bersih (plt.figure(figsize=(7.2, 4.2), dpi=160), facecolor="white"), warna kontras profesional (#1B3644, #0D9488, #2563EB, #D97706), font terbaca, dan simpan/tampilkan grafik dengan plt.tight_layout(), plt.savefig("grafik_soal.png", dpi=160, bbox_inches="tight", facecolor="white"), dan plt.show().
+6. ATURAN KERAS ANTI-BOCOR JAWABAN:
+   - Grafik HARUS 100% cocok dengan informasi soal dan kunci jawaban.
+   - NAMUN DILARANG KERAS menuliskan, menyorot, melingkari, atau memberi label nilai kunci jawaban/hasil akhir yang justru ditanyakan pada soal di judul, legenda, teks anotasi, maupun koordinat penunjuk jawaban! (Contoh: jika soal menanyakan luas/gradien/kecepatan saat t=4s/nilai maksimum/rata-rata, gambar kurva/datanya secara akurat, tetapi JANGAN tulis nilai jawabannya di gambar).
+7. Setelah menyimpan/menampilkan gambar, tulis 1 baris keterangan singkat diawali "CAPTION: " tanpa membocorkan jawaban.`;
+
+      try {
+        const execConfig: any = {
+          tools: [{ codeExecution: {} }],
+        };
+        if (useCache) {
+          execConfig.cachedContent = String(cachedContentName);
+        } else {
+          execConfig.systemInstruction =
+            "Anda adalah ahli visualisasi matematika, sains, dan statistik sekolah Indonesia menggunakan Python matplotlib. Selalu hitung titik data dari kode, sertakan judul, label sumbu, satuan, dan grid yang jelas, pastikan grafik sesuai kunci jawaban, dan JANGAN PERNAH membocorkan jawaban pada grafik.";
+        }
+
+        const { response: execResp } = await generateContentWithModelFallback({
+          ai,
+          contents: matplotlibPrompt,
+          config: execConfig,
+        });
+
+        recordCacheUsage(execResp.usageMetadata);
+        const { executableCodes, executionResults, generatedImages } = extractCodeExecutionParts(execResp);
+
+        if (generatedImages.length > 0) {
+          const finalImg = generatedImages[generatedImages.length - 1];
+          const respText = (execResp.text || "").trim();
+          const captionMatch = respText.match(/CAPTION:\s*(.+)/i);
+          const cleanCaption = captionMatch
+            ? captionMatch[1].trim()
+            : `Grafik ${topic || subject || "Soal Ujian"} (Python Matplotlib)`;
+
+          return {
+            imageUrl: finalImg.dataUrl,
+            caption: cleanCaption.slice(0, 180),
+            method: "matplotlib_code_execution",
+            pythonCode: executableCodes.map((c) => c.code).join("\n\n"),
+            executionOutput: executionResults.map((r) => r.output).filter(Boolean).join("\n"),
+          };
+        }
+      } catch (matplotlibErr) {
+        console.warn("Matplotlib Code Execution fallback to SVG:", matplotlibErr);
+      }
+    }
+
+    // Fallback SVG generator (when Code Execution is disabled or non-plot diagram did not emit PNG)
+    const svgPrompt = `Buatlah gambar ilustrasi atau diagram edukatif dalam format SVG yang bersih, akurat, dan mudah dibaca siswa untuk mendampingi soal ujian sekolah berikut:
+
+Mata Pelajaran: ${subject || "Umum"}
+Topik: ${topic || "-"}
+Teks Soal: """${questionText.trim()}"""
+${correctAnswer ? `Kunci Jawaban Internal (HANYA untuk konsistensi bentuk diagram, DILARANG BOCORKAN ke gambar): ${correctAnswer}` : ""}
+${hint ? `Petunjuk Gambar: ${hint}` : ""}
+
+Ketentuan wajib SVG:
+- Gunakan viewBox="0 0 640 340" dan background persegi panjang penuh berwarna cerah (#FFFFFF) agar kontras jelas di mode terang maupun gelap.
+- Jika berbentuk grafik/koordinat: WAJIB sertakan judul grafik, label sumbu X & Y lengkap dengan satuan, angka skala, dan garis grid tipis (#E2E8F0).
+- Gambar harus cocok dengan soal dan kunci jawaban, NAMUN DILARANG KERAS menuliskan atau membocorkan nilai kunci jawaban yang ditanyakan di soal ke dalam gambar.
+- Gunakan tipografi SVG yang rapi (font-family="sans-serif"), warna palet sekolah yang harmonis (#1B3644, #0D9488, #2563EB, #D97706, #DC2626), garis tegas, dan tanpa teks bertumpuk.
+- JANGAN menyertakan tag <script>, event handler, atau URL eksternal.`;
+
+    const imgConfig: any = {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          svgCode: { type: Type.STRING, description: "Valid standalone <svg viewBox='0 0 640 340' ...>...</svg> markup" },
+          caption: { type: Type.STRING, description: "Short Indonesian caption describing the diagram without leaking the answer" },
+        },
+        required: ["svgCode", "caption"],
+      },
+    };
+    if (useCache) {
+      imgConfig.cachedContent = String(cachedContentName);
+    } else {
+      imgConfig.systemInstruction =
+        "Anda adalah ilustrator buku pelajaran dan pembuat diagram sains/matematika profesional. Kembalikan JSON berisi kode SVG murni dan caption singkat dalam Bahasa Indonesia tanpa membocorkan jawaban.";
+    }
+
+    const { response: svgResponse } = await generateContentWithModelFallback({
+      ai,
+      contents: svgPrompt,
+      config: imgConfig,
+    });
+
+    recordCacheUsage(svgResponse.usageMetadata);
+    const parsed = safeParseJson(svgResponse.text || "{}", {});
+    const imageUrl = sanitizeSvgToDataUrl(parsed.svgCode);
+
+    return {
+      imageUrl,
+      caption: String(parsed.caption || "Ilustrasi diagram soal otomatis").trim(),
+      method: "svg",
+    };
+  };
+
+  // API endpoint for generating exam questions using Gemini AI (supports Context Caching, Code Execution & Matplotlib Charts)
   app.post("/api/gemini/generate-questions", async (req, res) => {
     try {
-      const { subject, grade, topic, difficulty, count, questionTypes } = req.body;
+      const {
+        subject,
+        grade,
+        topic,
+        difficulty,
+        count,
+        questionTypes,
+        cachedContentName,
+        useCodeExecution,
+        autoGenerateCharts = true,
+      } = req.body;
 
-      const prompt = `Generate ${count || 5} school examination questions for subject "${subject}", grade "${grade}", topic "${topic}", difficulty "${difficulty}". 
+      const useCache = Boolean(contextCachingConfig.enabled && cachedContentName);
+      const shouldRunCodeExec = Boolean(useCodeExecution && contextCachingConfig.codeExecutionEnabled);
+      const ai = getGeminiClient();
+
+      let verifiedWorkNotes = "";
+      let codeExecutionInfo: {
+        usedCodeExecution: boolean;
+        executableCodes: Array<{ language: string; code: string }>;
+        executionResults: Array<{ outcome: string; output: string }>;
+        chartsGenerated: number;
+      } = {
+        usedCodeExecution: false,
+        executableCodes: [],
+        executionResults: [],
+        chartsGenerated: 0,
+      };
+
+      if (shouldRunCodeExec) {
+        const verifyPrompt = `Rancang ${count || 5} soal ujian sekolah (${questionTypes?.join(", ") || "multiple_choice, essay"}) untuk mata pelajaran "${subject}", kelas "${grade}", topik "${topic}", tingkat kesulitan "${difficulty}".
+Gunakan tool Python Code Execution untuk menghitung, menguji rumus, memverifikasi angka, dan memastikan seluruh kunci jawaban serta pembahasannya 100% akurat secara matematis/logis.
+Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik fungsi, kurva gerak/fisika, diagram statistik, kurva kimia/ekonomi), tentukan fungsi/data pastinya dan pastikan grafik tidak membocorkan kunci jawaban.`;
+
+        const execConfig: any = {
+          tools: [{ codeExecution: {} }],
+        };
+        if (useCache) {
+          execConfig.cachedContent = String(cachedContentName);
+        } else {
+          execConfig.systemInstruction =
+            "Anda adalah ahli pembuat soal STEM & analitik kurikulum Indonesia. Gunakan tool Python codeExecution untuk menghitung dan memverifikasi setiap soal dan kunci jawabannya secara eksak.";
+        }
+
+        const { response: execResp } = await generateContentWithModelFallback({
+          ai,
+          contents: verifyPrompt,
+          config: execConfig,
+        });
+        recordCacheUsage(execResp.usageMetadata);
+        const extracted = extractCodeExecutionParts(execResp);
+        verifiedWorkNotes = (execResp.text || "").trim();
+        codeExecutionInfo = {
+          usedCodeExecution: true,
+          executableCodes: extracted.executableCodes,
+          executionResults: extracted.executionResults,
+          chartsGenerated: 0,
+        };
+      }
+
+      const prompt = `Generate ${count || 5} school examination questions in Bahasa Indonesia for subject "${subject}", grade "${grade}", topic "${topic}", difficulty "${difficulty}". 
       Allowed question types to include: ${questionTypes?.join(", ") || "multiple_choice, essay"}.
+      ${useCache ? "Base the questions accurately on the cached reference material provided in context." : ""}
+      ${verifiedWorkNotes ? `\nUse these Python Code-Execution verified calculations and solutions as the exact source of truth:\n"""\n${verifiedWorkNotes.slice(0, 12000)}\n"""\n` : ""}
+      
+      Important rules for graphics/charts:
+      - If a question benefits from or refers to a quantitative plot, function graph, kinematics/physics curve, chemistry/economics curve, or statistical chart, set "needsIllustration": true and fill "illustrationHint" with the exact function/data specification, axis labels with units, title, and range (WITHOUT revealing the final answer).
       
       Return valid JSON matching this schema:
       Array of objects where each object has:
@@ -120,275 +955,321 @@ async function startServer() {
       - correctAnswer (string, the correct option or model answer for essay)
       - explanation (string, explanation of the correct answer)
       - points (number, default 10)
+      - needsIllustration (boolean)
+      - illustrationHint (string, optional specification for matplotlib plot)
       `;
 
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          systemInstruction: "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                type: { type: Type.STRING, description: "multiple_choice, essay, or true_false" },
-                question: { type: Type.STRING },
-                options: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: "4 options for multiple choice or 2 for true_false, empty for essay"
-                },
-                correctAnswer: { type: Type.STRING },
-                explanation: { type: Type.STRING },
-                points: { type: Type.INTEGER }
+      const generateConfig: any = {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              type: { type: Type.STRING, description: "multiple_choice, essay, or true_false" },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: "4 options for multiple choice or 2 for true_false, empty for essay"
               },
-            }
+              correctAnswer: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+              points: { type: Type.INTEGER },
+              needsIllustration: { type: Type.BOOLEAN },
+              illustrationHint: { type: Type.STRING },
+            },
           }
-        },
+        }
+      };
+
+      if (useCache) {
+        generateConfig.cachedContent = String(cachedContentName);
+      } else {
+        generateConfig.systemInstruction =
+          "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only.";
+      }
+
+      const { response, modelUsed } = await generateContentWithModelFallback({
+        ai,
+        contents: prompt,
+        config: generateConfig,
       });
 
+      const cachedTokenCount = recordCacheUsage(response.usageMetadata);
       const text = response.text || "[]";
-      const questions = JSON.parse(text);
+      let questions: any[] = safeParseJson(text, []);
 
-      res.json({ success: true, questions });
+      // Automatically build Python (matplotlib) charts for questions that need a graph
+      if (Array.isArray(questions) && autoGenerateCharts && contextCachingConfig.codeExecutionEnabled) {
+        const enrichedQuestions: any[] = [];
+        for (const q of questions) {
+          if (q?.needsIllustration && q?.question) {
+            try {
+              const chartRes = await generateQuestionGraphicWithMatplotlib(ai, {
+                questionText: String(q.question),
+                options: Array.isArray(q.options) ? q.options : undefined,
+                correctAnswer: q.correctAnswer ? String(q.correctAnswer) : undefined,
+                explanation: q.explanation ? String(q.explanation) : undefined,
+                subject,
+                topic,
+                hint: q.illustrationHint ? String(q.illustrationHint) : undefined,
+                cachedContentName,
+                useMatplotlib: true,
+              });
+              codeExecutionInfo.usedCodeExecution = true;
+              if (chartRes.method === "matplotlib_code_execution") {
+                codeExecutionInfo.chartsGenerated += 1;
+                if (chartRes.pythonCode) {
+                  codeExecutionInfo.executableCodes.push({
+                    language: "PYTHON",
+                    code: chartRes.pythonCode,
+                  });
+                }
+                if (chartRes.executionOutput) {
+                  codeExecutionInfo.executionResults.push({
+                    outcome: "OUTCOME_OK",
+                    output: chartRes.executionOutput,
+                  });
+                }
+              }
+              enrichedQuestions.push({
+                ...q,
+                imageUrl: chartRes.imageUrl,
+                imageCaption: chartRes.caption,
+                chartPythonCode: chartRes.pythonCode,
+              });
+            } catch (chartErr) {
+              console.warn("Auto matplotlib chart skipped for question:", chartErr);
+              enrichedQuestions.push(q);
+            }
+          } else {
+            enrichedQuestions.push(q);
+          }
+        }
+        questions = enrichedQuestions;
+      }
+
+      res.json({
+        success: true,
+        modelUsed,
+        questions,
+        cacheUsage: {
+          usedCache: useCache,
+          cachedContentName: useCache ? String(cachedContentName) : null,
+          cachedTokenCount,
+          totalTokenCount: Number(response.usageMetadata?.totalTokenCount || 0),
+        },
+        codeExecutionInfo,
+      });
     } catch (error: any) {
       console.error("Gemini AI question generation error:", error);
       res.status(500).json({ 
         success: false, 
-        error: error.message || "Gagal memproses pembuatan soal." 
+        error: formatGeminiErrorMessage(error),
       });
     }
   });
 
-  // API endpoint for extracting ALL questions, answers, and points/weights from an uploaded PDF file
-  app.post("/api/gemini/parse-pdf-questions", async (req, res) => {
+  // Downloadable Word (.docx) template for teachers
+  app.get("/api/templates/soal-ujian.docx", async (_req, res) => {
     try {
-      const { pdfBase64, fileName, subject, grade } = req.body || {};
+      const buf = await generateWordQuestionTemplateBuffer();
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      );
+      res.setHeader(
+        "Content-Disposition",
+        'attachment; filename="template-soal-examguard.docx"'
+      );
+      res.send(buf);
+    } catch (error: any) {
+      console.error("Generate Word template error:", error);
+      res.status(500).json({
+        success: false,
+        error: "Gagal membuat file template Word (.docx).",
+      });
+    }
+  });
 
-      if (!pdfBase64 || typeof pdfBase64 !== "string") {
+  // Shared handler for unified upload: .docx, .doc (LibreOffice -> .docx), and .pdf (text or scan)
+  const handleParseUploadedQuestions = async (req: express.Request, res: express.Response) => {
+    try {
+      const body = req.body || {};
+      const fileBase64 = body.fileBase64 || body.pdfBase64;
+      const fileName = String(body.fileName || "naskah-soal").trim();
+      const subject = String(body.subject || "Umum").trim();
+      const grade = String(body.grade || "XII").trim();
+
+      if (!fileBase64 || typeof fileBase64 !== "string") {
         return res.status(400).json({
           success: false,
-          error: "File PDF wajib diunggah dan tidak boleh kosong.",
+          error: "File soal (.docx, .doc, atau .pdf) wajib diunggah dan tidak boleh kosong.",
+        });
+      }
+
+      const { mimeFromUri, base64: cleanBase64, buffer: fileBuffer } = extractBase64Payload(fileBase64);
+      const MAX_BYTES = 25 * 1024 * 1024;
+      if (!cleanBase64 || fileBuffer.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "File yang diunggah kosong atau rusak. Silakan pilih file yang valid.",
+        });
+      }
+      if (fileBuffer.length > MAX_BYTES) {
+        return res.status(413).json({
+          success: false,
+          error: `Ukuran file (${(fileBuffer.length / (1024 * 1024)).toFixed(1)} MB) melebihi batas maksimal 25 MB.`,
+        });
+      }
+
+      const ext = path.extname(fileName).toLowerCase();
+      const isPdf = ext === ".pdf" || mimeFromUri === "application/pdf" || isPdfBuffer(fileBuffer);
+      const isDocx =
+        ext === ".docx" ||
+        mimeFromUri === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+        isZipBuffer(fileBuffer);
+      const isDoc =
+        ext === ".doc" ||
+        mimeFromUri === "application/msword" ||
+        (!isPdf && !isDocx && isLegacyDocBuffer(fileBuffer));
+
+      if (!isPdf && !isDocx && !isDoc) {
+        return res.status(400).json({
+          success: false,
+          error: `Tipe file "${ext || mimeFromUri || "tidak dikenal"}" tidak didukung. Hanya file Word (.docx, .doc) dan PDF (.pdf) yang diperbolehkan.`,
+        });
+      }
+
+      // 1. Word (.docx / .doc -> LibreOffice -> .docx) exact-order OOXML + OMML + Table + Image extractor
+      if (isDocx || isDoc) {
+        if (ext === ".docx" && !isZipBuffer(fileBuffer)) {
+          return res.status(400).json({
+            success: false,
+            error: "File .docx rusak atau bukan dokumen Word OOXML yang valid.",
+          });
+        }
+        if (ext === ".doc" && !isZipBuffer(fileBuffer) && !isLegacyDocBuffer(fileBuffer)) {
+          return res.status(400).json({
+            success: false,
+            error: "File .doc rusak atau formatnya tidak valid. Pastikan file benar-benar dokumen Word (.doc/.docx).",
+          });
+        }
+
+        const wordRes = await parseWordDocumentBuffer({
+          buffer: fileBuffer,
+          fileName: fileName || (isDoc ? "soal.doc" : "soal.docx"),
+          subject,
+          grade,
+        });
+
+        return res.json({
+          success: true,
+          sourceFormat: wordRes.sourceFormat,
+          extractedImagesCount: wordRes.extractedImagesCount,
+          questions: wordRes.questions,
+        });
+      }
+
+      // 2. PDF (text-based or scanned image-based) via pdftotext + pdftoppm + Gemini Vision + sharp crop fallback
+      if (!isPdfBuffer(fileBuffer)) {
+        return res.status(400).json({
+          success: false,
+          error: "File PDF kosong, rusak, atau tidak memiliki header %PDF- yang valid.",
         });
       }
 
       if (!process.env.GEMINI_API_KEY) {
         return res.status(400).json({
           success: false,
-          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga pembacaan PDF tidak dapat dijalankan.",
+          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga OCR/pembacaan PDF tidak dapat dijalankan.",
         });
       }
-
-      const { base64: cleanBase64, buffer: pdfBuffer } = extractBase64Payload(pdfBase64);
-      if (!cleanBase64 || pdfBuffer.length === 0 || !isPdfBuffer(pdfBuffer)) {
-        return res.status(400).json({
-          success: false,
-          error: "File PDF kosong, rusak, atau bukan dokumen PDF yang valid.",
-        });
-      }
-
-      const prompt = `Baca dan ekstrak SELURUH butir soal dari file PDF ujian "${fileName || "soal-ujian.pdf"}" (Mata Pelajaran: "${subject || "Umum"}", Kelas: "${grade || "SMA"}").
-Aturan ekstraksi wajib:
-1. Ekstrak SEMUA soal yang ada di seluruh halaman PDF tanpa terlewat.
-2. Kenali jenis soal dengan tepat: "multiple_choice", "essay", "true_false", atau "fill_blank".
-3. Untuk pilihan ganda, masukkan seluruh opsi jawaban ke array "options" (tanpa mengulang huruf awalan A./B./C./D. jika sudah jelas, atau bersih dan rapi). Untuk esai/isian kosongkan array "options" ([]).
-4. Ekstrak kunci jawaban ("correctAnswer"). Jika kunci jawaban tertera di PDF, gunakan kunci tersebut (untuk pilihan ganda, nilai "correctAnswer" HARUS sama persis dengan salah satu string di "options"). Jika PDF belum menyertakan kunci jawaban, tentukan jawaban yang paling benar secara akademis dan tulis pembahasannya di "explanation".
-5. Ekstrak bobot/poin/skor tiap soal ("points") jika tertera di naskah PDF (misal: "Bobot 20", "(15 poin)", "Skor: 5"). Jika tidak tertulis eksplisit di PDF, berikan bobot proporsional yang masuk akal (misal 10 untuk pilihan ganda/benar-salah, 20 untuk uraian/esai).
-6. Tentukan "cognitiveLevel" dari pilihan: "C1 (Mengingat)", "C2 (Memahami)", "C3 (Menerapkan)", "C4 (Menganalisis)", "C5 (Mengevaluasi)", "C6 (Mencipta)".
-7. Tentukan "difficulty" dari pilihan: "Mudah", "Sedang", "Sulit".
-8. Jika teks soal merujuk pada gambar, grafik, tabel, bangun ruang, atau diagram (misal "Perhatikan gambar berikut"), set "needsIllustration": true dan isi "illustrationHint" dengan deskripsi visual diagram yang sesuai dengan soal tersebut agar dapat dibuatkan gambar otomatisnya.`;
 
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: [
-          {
-            inlineData: {
-              mimeType: "application/pdf",
-              data: cleanBase64,
-            },
-          },
-          prompt,
-        ],
-        config: {
-          systemInstruction:
-            "Anda adalah sistem OCR & parser naskah ujian sekolah Indonesia yang sangat teliti. Ekstrak setiap soal, opsi, kunci jawaban, pembahasan, dan bobot poin ke dalam JSON sesuai skema.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                number: { type: Type.INTEGER },
-                type: { type: Type.STRING, description: "multiple_choice, essay, true_false, or fill_blank" },
-                question: { type: Type.STRING },
-                options: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                correctAnswer: { type: Type.STRING },
-                explanation: { type: Type.STRING },
-                points: { type: Type.INTEGER },
-                topic: { type: Type.STRING },
-                cognitiveLevel: { type: Type.STRING },
-                difficulty: { type: Type.STRING },
-                needsIllustration: { type: Type.BOOLEAN },
-                illustrationHint: { type: Type.STRING },
-              },
-              required: ["type", "question", "correctAnswer", "points"],
-            },
-          },
-        },
+      const pdfRes = await parsePdfQuestionsMultimodal({
+        ai,
+        pdfBuffer: fileBuffer,
+        pdfBase64Clean: cleanBase64,
+        fileName: fileName || "soal-ujian.pdf",
+        subject,
+        grade,
+        generateContentWithModelFallback: ({ ai: client, contents, config }) =>
+          generateContentWithModelFallback({ ai: client, contents, config }),
+        safeParseJson,
       });
 
-      const rawText = response.text || "[]";
-      const parsed = JSON.parse(rawText);
-
-      if (!Array.isArray(parsed) || parsed.length === 0) {
-        return res.status(422).json({
-          success: false,
-          error: "Tidak ada butir soal yang berhasil terdeteksi dari file PDF tersebut. Pastikan PDF berisi teks soal yang dapat dibaca.",
-        });
-      }
-
-      const validTypes = new Set(["multiple_choice", "essay", "true_false", "fill_blank", "matching"]);
-      const validDifficulty = new Set(["Mudah", "Sedang", "Sulit"]);
-      const validCognitive = new Set([
-        "C1 (Mengingat)",
-        "C2 (Memahami)",
-        "C3 (Menerapkan)",
-        "C4 (Menganalisis)",
-        "C5 (Mengevaluasi)",
-        "C6 (Mencipta)",
-      ]);
-
-      const normalizedQuestions = parsed.map((item: any, idx: number) => {
-        const qType = validTypes.has(item.type) ? item.type : Array.isArray(item.options) && item.options.length > 0 ? "multiple_choice" : "essay";
-        const cleanedOptions = Array.isArray(item.options)
-          ? item.options.map((opt: any) => String(opt).trim()).filter(Boolean)
-          : [];
-
-        let resolvedAnswer = String(item.correctAnswer || "").trim();
-        if (qType === "multiple_choice" && cleanedOptions.length > 0) {
-          const exactMatch = cleanedOptions.find((o: string) => o.toLowerCase() === resolvedAnswer.toLowerCase());
-          if (exactMatch) {
-            resolvedAnswer = exactMatch;
-          } else {
-            // Handle single letter answer key like "A", "B", "C", "D", "E"
-            const letterMatch = resolvedAnswer.match(/^([A-Ea-e])(?:[\.\)\s]|$)/);
-            if (letterMatch) {
-              const optionIdx = letterMatch[1].toUpperCase().charCodeAt(0) - 65;
-              if (cleanedOptions[optionIdx]) {
-                resolvedAnswer = cleanedOptions[optionIdx];
-              }
-            }
-          }
-        } else if (qType === "true_false") {
-          const tfOpts = cleanedOptions.length >= 2 ? cleanedOptions : ["Benar", "Salah"];
-          const matchedTf = tfOpts.find((o: string) => o.toLowerCase() === resolvedAnswer.toLowerCase());
-          resolvedAnswer = matchedTf || tfOpts[0];
-        }
-
-        const rawPoints = Number(item.points);
-        const points = Number.isFinite(rawPoints) && rawPoints > 0 ? Math.round(rawPoints) : qType === "essay" ? 20 : 10;
-
-        return {
-          id: `q-pdf-${Date.now()}-${idx + 1}`,
-          type: qType,
-          question: String(item.question || "").trim(),
-          options: qType === "multiple_choice" || qType === "true_false" ? (cleanedOptions.length > 0 ? cleanedOptions : ["Benar", "Salah"]) : undefined,
-          correctAnswer: resolvedAnswer || (cleanedOptions[0] || "Lihat pembahasan kunci jawaban."),
-          explanation: String(item.explanation || "Diekstrak otomatis dari naskah soal PDF.").trim(),
-          points,
-          subject: subject || "Umum",
-          topic: String(item.topic || subject || "Materi PDF").trim(),
-          grade: grade || "XII",
-          cognitiveLevel: validCognitive.has(item.cognitiveLevel) ? item.cognitiveLevel : "C3 (Menerapkan)",
-          difficulty: validDifficulty.has(item.difficulty) ? item.difficulty : "Sedang",
-          needsIllustration: Boolean(item.needsIllustration),
-          illustrationHint: item.illustrationHint ? String(item.illustrationHint) : undefined,
-          approvedByTeacher: false,
-        };
+      return res.json({
+        success: true,
+        sourceFormat: pdfRes.sourceFormat,
+        pageCount: pdfRes.pageCount,
+        modelUsed: pdfRes.modelUsed,
+        croppedRegionsCount: pdfRes.croppedRegionsCount,
+        questions: pdfRes.questions,
       });
-
-      res.json({ success: true, questions: normalizedQuestions });
     } catch (error: any) {
-      console.error("Gemini PDF parse error:", error);
-      res.status(500).json({
+      console.error("Parse uploaded questions error:", error);
+      const rawMsg = String(error?.message || "");
+      const statusCode = /kosong|rusak|valid|didukung|wajib|tidak ada butir soal/i.test(rawMsg) ? 422 : 500;
+      res.status(statusCode).json({
         success: false,
-        error: error.message || "Gagal membaca dan mengekstrak soal dari file PDF.",
+        error: statusCode === 422 ? rawMsg : formatGeminiErrorMessage(error),
       });
     }
-  });
+  };
 
-  // API endpoint for generating an educational SVG illustration matching a question
+  app.post("/api/gemini/parse-questions", handleParseUploadedQuestions);
+  // Keep legacy route compatible for existing callers
+  app.post("/api/gemini/parse-pdf-questions", handleParseUploadedQuestions);
+
+  // API endpoint for generating an educational Matplotlib chart (via Python Code Execution) or SVG illustration matching a question
   app.post("/api/gemini/generate-question-image", async (req, res) => {
     try {
-      const { questionText, subject, topic, hint } = req.body || {};
+      const { questionText, options, correctAnswer, explanation, subject, topic, hint, cachedContentName, useMatplotlib } = req.body || {};
 
       if (!questionText || typeof questionText !== "string" || !questionText.trim()) {
         return res.status(400).json({
           success: false,
-          error: "Teks soal wajib diisi sebelum membuat gambar otomatis.",
+          error: "Teks soal wajib diisi sebelum membuat grafik/gambar otomatis.",
         });
       }
 
       if (!process.env.GEMINI_API_KEY) {
         return res.status(400).json({
           success: false,
-          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga pembuatan gambar otomatis tidak dapat dijalankan.",
+          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga pembuatan grafik tidak dapat dijalankan.",
         });
       }
 
-      const prompt = `Buatlah gambar ilustrasi atau diagram edukatif dalam format SVG yang bersih, akurat, dan mudah dibaca siswa untuk mendampingi soal ujian sekolah berikut:
-
-Mata Pelajaran: ${subject || "Umum"}
-Topik: ${topic || "-"}
-Teks Soal: """${questionText.trim()}"""
-${hint ? `Petunjuk Gambar: ${hint}` : ""}
-
-Ketentuan wajib SVG:
-- Gunakan viewBox="0 0 640 340" dan background persegi panjang penuh berwarna cerah (#F8FAFC atau #FFFFFF) agar kontras jelas di mode terang maupun gelap.
-- Gambar harus benar-benar merepresentasikan isi soal (misalnya diagram geometri dengan label sisi/sudut/angka yang tepat, grafik fungsi dengan sumbu X/Y dan titik penting, rangkaian listrik, struktur sel/biologi, gaya fisika dengan vektor panah, peta konsep, atau ilustrasi kontekstual soal).
-- Gunakan tipografi SVG yang rapi (font-family="sans-serif"), warna palet sekolah yang harmonis (#1B3644, #0D9488, #2563EB, #D97706, #DC2626), garis tegas, panah/label terbaca, dan tanpa teks bertumpuk.
-- JANGAN menyertakan tag <script>, event handler, atau URL eksternal.`;
-
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          systemInstruction:
-            "Anda adalah ilustrator buku pelajaran dan pembuat diagram sains/matematika profesional. Kembalikan JSON berisi kode SVG murni dan caption singkat dalam Bahasa Indonesia.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              svgCode: { type: Type.STRING, description: "Valid standalone <svg viewBox='0 0 640 340' ...>...</svg> markup" },
-              caption: { type: Type.STRING, description: "Short Indonesian caption describing the diagram" },
-            },
-            required: ["svgCode", "caption"],
-          },
-        },
+      const result = await generateQuestionGraphicWithMatplotlib(ai, {
+        questionText,
+        options: Array.isArray(options) ? options : undefined,
+        correctAnswer: correctAnswer ? String(correctAnswer) : undefined,
+        explanation: explanation ? String(explanation) : undefined,
+        subject,
+        topic,
+        hint,
+        cachedContentName,
+        useMatplotlib: useMatplotlib !== false,
       });
-
-      const parsed = JSON.parse(response.text || "{}");
-      const imageUrl = sanitizeSvgToDataUrl(parsed.svgCode);
 
       res.json({
         success: true,
-        imageUrl,
-        caption: String(parsed.caption || "Ilustrasi diagram soal otomatis").trim(),
+        imageUrl: result.imageUrl,
+        caption: result.caption,
+        method: result.method,
+        pythonCode: result.pythonCode,
+        executionOutput: result.executionOutput,
       });
     } catch (error: any) {
       console.error("Gemini question image generation error:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Gagal membuat gambar ilustrasi otomatis untuk soal.",
+        error: formatGeminiErrorMessage(error),
       });
     }
   });
@@ -396,7 +1277,7 @@ Ketentuan wajib SVG:
   // API endpoint for parsing teacher and student roster files (PDF, Word doc, Excel, CSV, text) using Gemini multimodal
   app.post("/api/gemini/parse-users-file", async (req, res) => {
     try {
-      const { fileBase64, fileName, mimeType, role } = req.body || {};
+      const { fileBase64, fileName, mimeType, role, targetClassName } = req.body || {};
 
       if (!fileBase64 || typeof fileBase64 !== "string") {
         return res.status(400).json({
@@ -422,6 +1303,7 @@ Ketentuan wajib SVG:
 
       const ext = path.extname(String(fileName || "")).toLowerCase();
       const resolvedMime = (mimeType || mimeFromUri || "").toLowerCase();
+      const cleanedTargetClass = role !== 'teacher' && typeof targetClassName === 'string' ? targetClassName.trim() : '';
 
       const prompt = `Ekstrak daftar akun ${role === 'teacher' ? 'Guru' : 'Siswa'} dari dokumen "${fileName || "data-pengguna"}" secara teliti.
 Untuk setiap orang, ekstrak:
@@ -429,7 +1311,8 @@ Untuk setiap orang, ekstrak:
 - email (string, email valid atau buatkan email sekolah jika tidak ada)
 - nip (string, untuk guru, kosongkan jika siswa)
 - nisn (string, untuk siswa, kosongkan jika guru)
-- className (string, untuk siswa misal "XII MIPA 1", kosongkan jika guru)
+- subject (string, mata pelajaran yang diampu jika guru, kosongkan jika siswa)
+- className (string, ${cleanedTargetClass ? `WAJIB isi "${cleanedTargetClass}" untuk semua siswa` : 'untuk siswa misal "XII MIPA 1", kosongkan jika guru'})
 - phone (string, opsional)
 - password (string, default "guru123" untuk guru atau "siswa123" untuk siswa jika tidak tertulis).
 
@@ -552,8 +1435,8 @@ Keluarkan hasil sebagai JSON array objek.`;
       }
 
       const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+      const { response } = await generateContentWithModelFallback({
+        ai,
         contents: geminiContents,
         config: {
           systemInstruction: "Anda adalah sistem ekstraksi data roster sekolah Indonesia. Ekstrak nama, email, nip/nisn, dan kelas ke dalam JSON array.",
@@ -567,6 +1450,7 @@ Keluarkan hasil sebagai JSON array objek.`;
                 email: { type: Type.STRING },
                 nip: { type: Type.STRING },
                 nisn: { type: Type.STRING },
+                subject: { type: Type.STRING },
                 className: { type: Type.STRING },
                 phone: { type: Type.STRING },
                 password: { type: Type.STRING },
@@ -578,7 +1462,7 @@ Keluarkan hasil sebagai JSON array objek.`;
       });
 
       const rawText = response.text || "[]";
-      const parsed = JSON.parse(rawText);
+      const parsed = safeParseJson(rawText, []);
 
       if (!Array.isArray(parsed) || parsed.length === 0) {
         return res.status(422).json({
@@ -594,7 +1478,11 @@ Keluarkan hasil sebagai JSON array objek.`;
         role: role || "student",
         nip: role === 'teacher' ? String(item.nip || `NIP-${Date.now()}-${idx}`).trim() : undefined,
         nisn: role === 'student' ? String(item.nisn || `NISN-${Date.now()}-${idx}`).trim() : undefined,
-        className: role === 'student' ? String(item.className || "XII MIPA 1").trim() : undefined,
+        subject: role === 'teacher' && item.subject ? String(item.subject).trim() : undefined,
+        className:
+          role === 'student'
+            ? (cleanedTargetClass || String(item.className || "XII MIPA 1").trim())
+            : undefined,
         phone: item.phone ? String(item.phone) : undefined,
         password: item.password ? String(item.password) : role === 'teacher' ? 'guru123' : 'siswa123',
         status: "active",
@@ -604,7 +1492,7 @@ Keluarkan hasil sebagai JSON array objek.`;
       res.json({ success: true, users: normalizedUsers });
     } catch (err: any) {
       console.error("Parse users file error:", err);
-      res.status(500).json({ success: false, error: err.message || "Gagal memproses file data pengguna." });
+      res.status(500).json({ success: false, error: formatGeminiErrorMessage(err) });
     }
   });
 
@@ -629,13 +1517,337 @@ Keluarkan hasil sebagai JSON array objek.`;
     });
   });
 
-  // Vite middleware for development
-  const vite = await createViteServer({
-    server: { middlewareMode: true },
-    appType: "spa",
+  // ===================== SECURE STUDENT EXAM DELIVERY, AUTOSAVE & SERVER GRADING =====================
+  const stripExamAnswerKeys = (exam: any) => {
+    if (!exam || typeof exam !== "object") return exam;
+    return {
+      ...exam,
+      questions: Array.isArray(exam.questions)
+        ? exam.questions.map((q: any) => {
+            const { correctAnswer: _ca, explanation: _ex, rubricCriteria: _rc, ...safeQ } = q || {};
+            return safeQ;
+          })
+        : [],
+    };
+  };
+
+  const normalizeAnswerForCompare = (val: any): string =>
+    String(val ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  const gradeExamOnServer = (exam: any, studentAnswers: Record<string, string>) => {
+    const questions = Array.isArray(exam?.questions) ? exam.questions : [];
+    let totalEarned = 0;
+    let totalMax = 0;
+
+    for (const q of questions) {
+      const weight = Number.isFinite(Number(q?.points)) ? Math.max(0, Number(q.points)) : 10;
+      totalMax += weight;
+      const ans = normalizeAnswerForCompare(studentAnswers?.[q.id]);
+      const key = normalizeAnswerForCompare(q?.correctAnswer);
+      if (!ans || !key) continue;
+
+      let isMatch = ans === key;
+      if (!isMatch && Array.isArray(q?.options) && q.options.length > 0) {
+        const normalizedOpts = q.options.map((o: any) => normalizeAnswerForCompare(o));
+        // Support single-letter key (a..e) matching option text, or vice versa
+        if (/^[a-e]$/.test(key)) {
+          const idx = key.charCodeAt(0) - 97;
+          if (normalizedOpts[idx] && ans === normalizedOpts[idx]) {
+            isMatch = true;
+          }
+        }
+        if (!isMatch && /^[a-e]$/.test(ans)) {
+          const idx = ans.charCodeAt(0) - 97;
+          if (normalizedOpts[idx] && key === normalizedOpts[idx]) {
+            isMatch = true;
+          }
+        }
+      }
+
+      if (isMatch) {
+        totalEarned += weight;
+      }
+    }
+
+    const score = Math.round(Math.min(100, totalEarned) * 100) / 100;
+    const maxScore = Math.round((totalMax > 0 ? totalMax : 100) * 100) / 100;
+    return { score, maxScore };
+  };
+
+  app.get("/api/student/exams", async (req, res) => {
+    try {
+      const schoolId = String(req.query.schoolId || "").trim();
+      const state = await readPersistedDiskState();
+      const allExams = Array.isArray(state?.exams) ? state.exams : [];
+      const activeSanitized = allExams
+        .filter(
+          (ex: any) =>
+            ex &&
+            ex.approvedByAdmin &&
+            ex.status === "active" &&
+            (!schoolId || !ex.schoolId || ex.schoolId === schoolId)
+        )
+        .map(stripExamAnswerKeys);
+
+      res.json({ success: true, exams: activeSanitized });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || "Gagal memuat daftar ujian siswa." });
+    }
   });
 
-  app.use(vite.middlewares);
+  app.post("/api/student/exams/:examId/start", async (req, res) => {
+    try {
+      const examId = String(req.params.examId || "").trim();
+      const { studentId, studentName, studentClass, token } = req.body || {};
+      if (!examId || !studentId) {
+        return res.status(400).json({ success: false, error: "Identitas ujian dan siswa wajib disertakan." });
+      }
+
+      const state = (await readPersistedDiskState()) || {};
+      const examsList = Array.isArray(state.exams) ? state.exams : [];
+      const targetExam = examsList.find((e: any) => e && e.id === examId);
+      if (!targetExam) {
+        return res.status(404).json({ success: false, error: "Ujian tidak ditemukan di server." });
+      }
+
+      if (targetExam.token && String(token || "").trim().toUpperCase() !== String(targetExam.token).trim().toUpperCase()) {
+        return res.status(403).json({ success: false, error: "Token ujian tidak valid." });
+      }
+
+      const attemptId = `att-prog-${examId}-${studentId}`;
+      const existingAttempts = Array.isArray(state.attempts) ? state.attempts : [];
+      const existingAttempt = existingAttempts.find((a: any) => a && a.id === attemptId);
+
+      let activeAttempt = existingAttempt;
+      if (!activeAttempt) {
+        activeAttempt = {
+          id: attemptId,
+          examId: targetExam.id,
+          examTitle: targetExam.title,
+          studentId: String(studentId),
+          studentName: String(studentName || "Siswa"),
+          studentClass: String(studentClass || "-"),
+          startTime: new Date().toISOString(),
+          answers: {},
+          flagged: {},
+          currentQuestionIndex: 0,
+          timeLeftSeconds: Math.max(1, Number(targetExam.durationMinutes) || 60) * 60,
+          maxScore: Math.round(
+            (Array.isArray(targetExam.questions)
+              ? targetExam.questions.reduce((s: number, q: any) => s + (Number(q?.points) || 0), 0)
+              : 100) * 100
+          ) / 100 || 100,
+          violations: [],
+          status: "in_progress",
+          lastSavedAt: new Date().toISOString(),
+        };
+        await writePersistedDiskState({ attempts: [activeAttempt] });
+      }
+
+      res.json({
+        success: true,
+        exam: stripExamAnswerKeys(targetExam),
+        attempt: activeAttempt,
+      });
+    } catch (err: any) {
+      console.error("Start student exam error:", err);
+      res.status(500).json({ success: false, error: err.message || "Gagal memulai sesi ujian." });
+    }
+  });
+
+  app.post("/api/student/exams/:examId/autosave", async (req, res) => {
+    try {
+      const examId = String(req.params.examId || "").trim();
+      const { studentId, studentName, studentClass, answers, flagged, currentQuestionIndex, timeLeftSeconds, violations } =
+        req.body || {};
+
+      if (!examId || !studentId) {
+        return res.status(400).json({ success: false, error: "examId dan studentId wajib diisi." });
+      }
+
+      const state = (await readPersistedDiskState()) || {};
+      const targetExam = (Array.isArray(state.exams) ? state.exams : []).find((e: any) => e && e.id === examId);
+      const attemptId = `att-prog-${examId}-${studentId}`;
+      const existingAttempt = (Array.isArray(state.attempts) ? state.attempts : []).find((a: any) => a && a.id === attemptId);
+
+      // Do not overwrite already submitted attempts
+      if (existingAttempt && existingAttempt.status !== "in_progress") {
+        return res.json({ success: true, alreadySubmitted: true, attempt: existingAttempt });
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedAttempt = {
+        ...(existingAttempt || {}),
+        id: attemptId,
+        examId,
+        examTitle: targetExam?.title || existingAttempt?.examTitle || "Ujian Sekolah",
+        studentId: String(studentId),
+        studentName: String(studentName || existingAttempt?.studentName || "Siswa"),
+        studentClass: String(studentClass || existingAttempt?.studentClass || "-"),
+        startTime: existingAttempt?.startTime || nowIso,
+        answers: answers && typeof answers === "object" ? answers : existingAttempt?.answers || {},
+        flagged: flagged && typeof flagged === "object" ? flagged : existingAttempt?.flagged || {},
+        currentQuestionIndex: Number.isFinite(Number(currentQuestionIndex)) ? Number(currentQuestionIndex) : 0,
+        timeLeftSeconds: Number.isFinite(Number(timeLeftSeconds)) ? Math.max(0, Number(timeLeftSeconds)) : undefined,
+        violations: Array.isArray(violations) ? violations : existingAttempt?.violations || [],
+        maxScore: existingAttempt?.maxScore || 100,
+        status: "in_progress",
+        lastSavedAt: nowIso,
+      };
+
+      await writePersistedDiskState({ attempts: [updatedAttempt] });
+      res.json({ success: true, lastSavedAt: nowIso });
+    } catch (err: any) {
+      console.error("Autosave exam error:", err);
+      res.status(500).json({ success: false, error: err.message || "Gagal autosave jawaban." });
+    }
+  });
+
+  app.post("/api/student/exams/:examId/submit", async (req, res) => {
+    try {
+      const examId = String(req.params.examId || "").trim();
+      const { studentId, studentName, studentClass, answers, violations, status } = req.body || {};
+      if (!examId || !studentId) {
+        return res.status(400).json({ success: false, error: "examId dan studentId wajib diisi." });
+      }
+
+      const state = (await readPersistedDiskState()) || {};
+      const targetExam = (Array.isArray(state.exams) ? state.exams : []).find((e: any) => e && e.id === examId);
+      if (!targetExam) {
+        return res.status(404).json({ success: false, error: "Ujian tidak ditemukan di server untuk penilaian." });
+      }
+
+      const finalAnswers = answers && typeof answers === "object" ? answers : {};
+      const { score, maxScore } = gradeExamOnServer(targetExam, finalAnswers);
+
+      const attemptId = `att-prog-${examId}-${studentId}`;
+      const existingAttempt = (Array.isArray(state.attempts) ? state.attempts : []).find((a: any) => a && a.id === attemptId);
+      const validFinalStatus = ["submitted", "auto_submitted", "disqualified"].includes(status)
+        ? status
+        : "submitted";
+
+      const gradedAttempt = {
+        id: attemptId,
+        examId: targetExam.id,
+        examTitle: targetExam.title,
+        studentId: String(studentId),
+        studentName: String(studentName || existingAttempt?.studentName || "Siswa"),
+        studentClass: String(studentClass || existingAttempt?.studentClass || "-"),
+        startTime: existingAttempt?.startTime || new Date().toISOString(),
+        endTime: new Date().toISOString(),
+        answers: finalAnswers,
+        score,
+        maxScore,
+        violations: Array.isArray(violations) ? violations : existingAttempt?.violations || [],
+        status: validFinalStatus,
+        lastSavedAt: new Date().toISOString(),
+      };
+
+      await writePersistedDiskState({ attempts: [gradedAttempt] });
+      res.json({ success: true, attempt: gradedAttempt });
+    } catch (err: any) {
+      console.error("Submit & grade exam error:", err);
+      res.status(500).json({ success: false, error: err.message || "Gagal menilai dan mengumpulkan ujian di server." });
+    }
+  });
+
+  // Persistent app state endpoints (non-destructive merge on disk)
+  app.get("/api/state", async (req, res) => {
+    try {
+      const saved = await readPersistedDiskState();
+      if (!saved) {
+        return res.json({ success: true, exists: false, state: null });
+      }
+      const role = String(req.query.role || "").trim().toLowerCase();
+      if (role === "student") {
+        return res.json({
+          success: true,
+          exists: true,
+          state: {
+            ...saved,
+            exams: Array.isArray(saved.exams) ? saved.exams.map(stripExamAnswerKeys) : [],
+            questions: Array.isArray(saved.questions)
+              ? saved.questions.map((q: any) => {
+                  const { correctAnswer: _ca, explanation: _ex, rubricCriteria: _rc, ...safeQ } = q || {};
+                  return safeQ;
+                })
+              : [],
+          },
+        });
+      }
+      res.json({ success: true, exists: true, state: saved });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || "Gagal memuat state tersimpan." });
+    }
+  });
+
+  app.post("/api/state", async (req, res) => {
+    try {
+      const payload = req.body || {};
+      const saved = await writePersistedDiskState(payload);
+      res.json({ success: true, updatedAt: saved.updatedAt });
+    } catch (err: any) {
+      console.error("Save app state error:", err);
+      res.status(500).json({ success: false, error: err.message || "Gagal menyimpan state aplikasi." });
+    }
+  });
+
+  // Ensure unknown /api/* routes ALWAYS return JSON (never HTML SPA fallback)
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({
+      success: false,
+      error: "Endpoint API tidak ditemukan pada server.",
+    });
+  });
+
+  // Ensure Express middleware errors (e.g., PayloadTooLargeError, malformed JSON) return JSON, never HTML
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) return next();
+    if (res.headersSent) return next(err);
+
+    if (err.type === "entity.too.large" || err.status === 413) {
+      return res.status(413).json({
+        success: false,
+        error: "Ukuran file atau payload terlalu besar (batas maksimal 60 MB).",
+      });
+    }
+    if (err instanceof SyntaxError && "body" in err) {
+      return res.status(400).json({
+        success: false,
+        error: "Format body JSON permintaan tidak valid.",
+      });
+    }
+
+    if (req.path.startsWith("/api")) {
+      return res.status(err.status || 500).json({
+        success: false,
+        error: err.message || "Terjadi kesalahan internal server.",
+      });
+    }
+    return next(err);
+  });
+
+  // Serve built static assets in production if dist/ exists, otherwise mount Vite middleware
+  const distPath = path.join(__dirname, "dist");
+  const distIndexPath = path.join(distPath, "index.html");
+  const useStaticProd = process.env.NODE_ENV === "production" && fs.existsSync(distIndexPath);
+
+  if (useStaticProd) {
+    app.use(express.static(distPath));
+    app.get("*", (_req, res) => {
+      res.sendFile(distIndexPath);
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+
+    app.use(vite.middlewares);
+  }
 
   const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
   app.listen(port, "0.0.0.0", () => {
