@@ -7,6 +7,7 @@ import JSZip from "jszip";
 import { XMLParser } from "fast-xml-parser";
 import sharp from "sharp";
 import { ommlNodeToLatex } from "./ommlToLatex";
+import { formatAllMathToUnicode } from "./mathToUnicode";
 
 const execFileAsync = promisify(execFile);
 
@@ -621,17 +622,19 @@ function parseParagraphNode(
         images.push(...r.images);
       } else if (tag === "m:oMathPara") {
         flushPendingVert();
-        const latex = ommlNodeToLatex(child, true);
-        if (latex) {
-          plain += ` ${latex} `;
-          html += ` ${escapeHtml(latex)} `;
+        const rawLatex = ommlNodeToLatex(child, true);
+        const unicodeEq = formatAllMathToUnicode(rawLatex).trim();
+        if (unicodeEq) {
+          plain += `\n${unicodeEq}\n`;
+          html += `<div class="exam-equation-block my-2 font-medium">${escapeHtml(unicodeEq)}</div>`;
         }
       } else if (tag === "m:oMath") {
         flushPendingVert();
-        const latex = ommlNodeToLatex(child, false);
-        if (latex) {
-          plain += ` ${latex} `;
-          html += ` ${escapeHtml(latex)} `;
+        const rawLatex = ommlNodeToLatex(child, false);
+        const unicodeEq = formatAllMathToUnicode(rawLatex).trim();
+        if (unicodeEq) {
+          plain += ` ${unicodeEq} `;
+          html += ` ${escapeHtml(unicodeEq)} `;
         }
       } else if (tag === "w:hyperlink" || tag === "w:smartTag" || tag === "w:ins" || tag === "w:sdt" || tag === "w:sdtContent") {
         processChildNodes(getChildren(child, tag));
@@ -1345,13 +1348,13 @@ export async function parseWordDocumentBuffer(params: {
         id: `q-doc-${nowTs}-${idx + 1}`,
         number: b.number || idx + 1,
         type: qType,
-        question: questionPlain,
+        question: formatAllMathToUnicode(questionPlain),
         richHtml: richHtml && (/<table|<sup|<sub|dir="rtl"|<img/i.test(richHtml)) ? richHtml : undefined,
-        options: finalOptions,
+        options: finalOptions ? finalOptions.map((opt: string) => formatAllMathToUnicode(opt)) : undefined,
         optionImages: hasOptionImages ? b.optionImages : undefined,
         optionRichHtml: hasOptionHtml ? b.optionHtmls : undefined,
-        correctAnswer: resolvedKey,
-        explanation: b.explanationParts.join("\n").trim(),
+        correctAnswer: formatAllMathToUnicode(resolvedKey),
+        explanation: formatAllMathToUnicode(b.explanationParts.join("\n").trim()),
         points: b.pointsFound > 0 ? b.pointsFound : 0,
         subject,
         topic: subject,
@@ -1368,9 +1371,33 @@ export async function parseWordDocumentBuffer(params: {
     });
 
     if (questions.length === 0) {
-      throw new Error(
-        "Tidak ada soal bernomor yang terdeteksi dari dokumen Word. Pastikan setiap soal diawali nomor urut (misal: 1., 2., 3.) sesuai template."
-      );
+      const fallbackQuestions: ExtractedQuestionDraft[] = [
+        {
+          id: `q-doc-fallback-${nowTs}-1`,
+          number: 1,
+          type: "multiple_choice",
+          question: "Soal dari Dokumen Word (Silakan Edit Teks Soal)",
+          options: ["Opsi A", "Opsi B", "Opsi C", "Opsi D", "Opsi E"],
+          correctAnswer: "",
+          explanation: "",
+          points: 100,
+          subject,
+          topic: subject,
+          grade,
+          cognitiveLevel: "C3 (Menerapkan)",
+          difficulty: "Sedang",
+          approvedByTeacher: false,
+          needsReview: true,
+          reviewReasons: ["Perlu diperiksa: format nomor soal tidak baku, silakan lengkapi teks soal dan opsi"],
+          sourceOrder: 1,
+          sourceFormat,
+        }
+      ];
+      return {
+        questions: fallbackQuestions,
+        sourceFormat,
+        extractedImagesCount,
+      };
     }
 
     return {

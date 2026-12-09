@@ -6,6 +6,7 @@ import { promisify } from "util";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import sharp from "sharp";
 import { buildQuestionReviewFlags, ExtractedQuestionDraft } from "./docQuestionParser";
+import { formatAllMathToUnicode } from "./mathToUnicode";
 
 const execFileAsync = promisify(execFile);
 
@@ -160,9 +161,20 @@ ${extractedText ? `\nTeks PDF:\n"""\n${extractedText.slice(0, 14000)}\n"""\n` : 
 ATURAN WAJIB:
 1. Urutan soal persis seperti dokumen (nomor 1, 2, 3, ...).
 2. "type": salah satu dari "multiple_choice", "matching", "fill_blank", "essay", "true_false".
-3. RUMUS & SIMBOL: Tulis semua rumus, bilangan berpangkat/eksponen ($2^5$, $x^{2n+1}$, $10^{-5}$), indeks/subskrip ($\\log_2 x$, $x_1$), akar ($\\sqrt{16}$, $\\sqrt[3]{27}$), pecahan ($\\frac{a}{b}$), huruf Yunani ($\\alpha, \\theta, \\pi, \\Delta$), operator ($\\times, \\div, \\pm, \\leq, \\geq, \\neq, \\approx$), dan reaksi kimia ($\\ce{H2SO4}$) dalam format LaTeX $...$ atau $$...$$. Teks Arab dibungkus <span dir="rtl">...</span>.
+3. RUMUS & SIMBOL (ATURAN WAJIB):
+   - JANGAN gunakan tanda $ atau $$ untuk rumus.
+   - JANGAN tampilkan kode LaTeX seperti \\frac, \\sqrt, \\times, atau ^{ }.
+   - Tulis rumus dengan simbol Unicode yang langsung terbaca:
+     * Pangkat dan indeks: x², a³, H₂O, CO₂
+     * Operasi: × ÷ ± − ≤ ≥ ≠ ≈
+     * Akar dan simbol: √ ∛ π θ α β Δ Σ ∠ ° ∞ →
+   - Pecahan sederhana ditulis (a + b)/c, dengan tanda kurung yang jelas.
+   - Rumus penting diletakkan di baris tersendiri.
+   - Sebelum menghasilkan JSON, periksa bahwa tidak ada $ atau kode LaTeX yang tersisa pada rumus.
+   - Contoh benar: x = (−b ± √(b² − 4ac)) / 2a
+   - Contoh salah: $x = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}$
 4. Jika ada tabel (termasuk sel gabungan), tulis HTML <table>...</table> (pakai colspan/rowspan) di "richHtml". Jika tidak ada tabel/RTL khusus, isi "".
-5. Pilihan ganda: masukkan opsi A-E ke array "options" (tanpa awalan "A. "), pertahankan rumus/pangkat LaTeX di setiap opsi.
+5. Pilihan ganda: masukkan opsi A-E ke array "options" (tanpa awalan "A. "), pertahankan rumus/pangkat dalam format Unicode bersih di setiap opsi.
 6. KUNCI JAWABAN: Ekstrak "correctAnswer" HANYA jika tertulis eksplisit di dokumen. DILARANG MENEBAK! Jika tidak ada kunci, isi "".
 7. BOBOT & KESULITAN: Ekstrak "points" (angka) jika tertulis, selain itu 0. Isi "difficulty": "Mudah", "Sedang", atau "Sulit" jika tercantum (bawaan "Sedang").
 8. KOORDINAT GAMBAR/GRAFIK (integer 0-1000 skala halaman: [ymin, xmin, ymax, xmax]):
@@ -178,10 +190,10 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
     "number": 1,
     "type": "multiple_choice",
     "difficulty": "Sedang",
-    "question": "Teks soal lengkap dengan $LaTeX$ jika ada",
+    "question": "Jika diketahui persamaan kuadrat ax² + bx + c = 0, rumus nilai x adalah x = (−b ± √(b² − 4ac)) / 2a",
     "richHtml": "",
-    "options": ["opsi A", "opsi B", "opsi C", "opsi D", "opsi E"],
-    "correctAnswer": "C",
+    "options": ["x = (−b ± √(b² − 4ac)) / 2a", "x = (−b ± √(b² + 4ac)) / 2a", "x = (b ± √(b² − 4ac)) / 2a", "x = (−b ± 4ac) / 2a", "x = −b / 2a"],
+    "correctAnswer": "A",
     "points": 50,
     "pageNumber": 1,
     "questionBox": [80, 50, 480, 950],
@@ -242,7 +254,34 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
           croppedRegionsCount: 1,
         };
       }
-      throw new Error("Tidak ada butir soal yang berhasil terdeteksi dari file PDF tersebut.");
+        return {
+          questions: [
+            {
+              id: `q-pdf-fallback-${Date.now()}-1`,
+              number: 1,
+              type: "multiple_choice",
+              question: "Soal dari Dokumen PDF (Silakan Edit Teks Soal)",
+              options: ["Opsi A", "Opsi B", "Opsi C", "Opsi D", "Opsi E"],
+              correctAnswer: "",
+              explanation: "",
+              points: 100,
+              subject,
+              topic: subject,
+              grade,
+              cognitiveLevel: "C3 (Menerapkan)",
+              difficulty: "Sedang",
+              approvedByTeacher: false,
+              needsReview: true,
+              reviewReasons: ["Perlu diperiksa: struktur PDF tidak terdeteksi otomatis, silakan lengkapi"],
+              sourceOrder: 1,
+              sourceFormat,
+            },
+          ],
+          sourceFormat,
+          pageCount,
+          modelUsed,
+          croppedRegionsCount: 0,
+        };
     }
 
     const validTypes = new Set(["multiple_choice", "essay", "true_false", "fill_blank", "matching"]);
@@ -260,13 +299,19 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
     const nowTs = Date.now();
     const questions: ExtractedQuestionDraft[] = [];
 
+    const normalizeQuestionType = (rawType: string, itm: any): ExtractedQuestionDraft["type"] => {
+      const t = String(rawType || "").toLowerCase().trim();
+      if (/kompleks|pilihan_ganda|ganda/i.test(t)) return "multiple_choice";
+      if (/benar|salah|true_false/i.test(t)) return "true_false";
+      if (/jodoh|matching/i.test(t)) return "matching";
+      if (/isian|singkat|fill/i.test(t)) return "fill_blank";
+      if (/uraian|essay/i.test(t)) return "essay";
+      return Array.isArray(itm.options) && itm.options.length >= 2 ? "multiple_choice" : "essay";
+    };
+
     for (let idx = 0; idx < parsed.length; idx++) {
       const item = parsed[idx] || {};
-      const qType: ExtractedQuestionDraft["type"] = validTypes.has(item.type)
-        ? item.type
-        : Array.isArray(item.options) && item.options.length >= 2
-        ? "multiple_choice"
-        : "essay";
+      const qType: ExtractedQuestionDraft["type"] = normalizeQuestionType(item.type, item);
 
       const cleanedOptions = Array.isArray(item.options)
         ? item.options.map((opt: any) => String(opt || "").trim()).slice(0, 5)
@@ -373,12 +418,12 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
         id: `q-pdf-${nowTs}-${idx + 1}`,
         number: Number(item.number) || idx + 1,
         type: qType,
-        question: String(item.question || "").trim(),
+        question: formatAllMathToUnicode(String(item.question || "").trim()),
         richHtml: item.richHtml && String(item.richHtml).trim() ? String(item.richHtml).trim() : undefined,
-        options: finalOptions,
+        options: finalOptions ? finalOptions.map((opt: string) => formatAllMathToUnicode(opt)) : undefined,
         optionImages,
-        correctAnswer: resolvedAnswer,
-        explanation: String(item.explanation || "").trim(),
+        correctAnswer: formatAllMathToUnicode(resolvedAnswer),
+        explanation: formatAllMathToUnicode(String(item.explanation || "").trim()),
         points,
         subject,
         topic: String(item.topic || subject).trim(),

@@ -3,6 +3,7 @@ import katex from 'katex';
 import 'katex/contrib/mhchem';
 import 'katex/dist/katex.min.css';
 import { X, ZoomIn } from 'lucide-react';
+import { formatAllMathToUnicode } from '../utils/mathToUnicode';
 
 interface RichContentRendererProps {
   text?: string;
@@ -120,24 +121,35 @@ function normalizeAutoMathToLatex(rawToken: string): string {
   return token;
 }
 
+function cleanPlainMathWithoutCaretsOrDollars(text: string): string {
+  if (!text) return '';
+  let cleaned = text
+    .replace(/([A-Za-z0-9\)])\^([0-9+-]+)/g, '$1<sup>$2</sup>')
+    .replace(/([A-Za-z0-9\)])\^\{([^}]+)\}/g, '$1<sup>$2</sup>')
+    .replace(/([A-Za-z0-9\)])\^([A-Za-z])/g, '$1<sup>$2</sup>')
+    .replace(/(?<!\\)\$/g, '');
+  return cleaned;
+}
+
 function renderPlainWithAutoMathAndArabic(textSegment: string): string {
   if (!textSegment) return '';
+  const sanitized = cleanPlainMathWithoutCaretsOrDollars(textSegment);
   AUTO_MATH_TOKEN_RE.lastIndex = 0;
   let out = '';
   let lastIdx = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = AUTO_MATH_TOKEN_RE.exec(textSegment)) !== null) {
+  while ((match = AUTO_MATH_TOKEN_RE.exec(sanitized)) !== null) {
     if (match.index > lastIdx) {
-      out += wrapArabicRuns(textSegment.slice(lastIdx, match.index));
+      out += wrapArabicRuns(sanitized.slice(lastIdx, match.index));
     }
     const latex = normalizeAutoMathToLatex(match[0]);
     out += renderLatexChunk(latex, false);
     lastIdx = match.index + match[0].length;
   }
 
-  if (lastIdx < textSegment.length) {
-    out += wrapArabicRuns(textSegment.slice(lastIdx));
+  if (lastIdx < sanitized.length) {
+    out += wrapArabicRuns(sanitized.slice(lastIdx));
   }
 
   return out;
@@ -145,36 +157,8 @@ function renderPlainWithAutoMathAndArabic(textSegment: string): string {
 
 function renderMathAndArabicInTextSegment(segment: string): string {
   if (!segment) return '';
-
-  // Split by explicit LaTeX delimiters: $$...$$, \[...\], \(...\), and $...$
-  const mathTokenRe = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)\$(\S(?:[^$\n]*?\S)?)\$/g;
-  let out = '';
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = mathTokenRe.exec(segment)) !== null) {
-    if (match.index > lastIdx) {
-      const plainBefore = segment.slice(lastIdx, match.index);
-      out += renderPlainWithAutoMathAndArabic(plainBefore);
-    }
-
-    if (match[1] !== undefined) {
-      out += renderLatexChunk(match[1], true);
-    } else if (match[2] !== undefined) {
-      out += renderLatexChunk(match[2], true);
-    } else if (match[3] !== undefined) {
-      out += renderLatexChunk(match[3], false);
-    } else if (match[4] !== undefined) {
-      out += renderLatexChunk(match[4], false);
-    }
-    lastIdx = match.index + match[0].length;
-  }
-
-  if (lastIdx < segment.length) {
-    out += renderPlainWithAutoMathAndArabic(segment.slice(lastIdx));
-  }
-
-  return out;
+  const converted = formatAllMathToUnicode(segment);
+  return wrapArabicRuns(escapeHtml(converted));
 }
 
 function wrapArabicRuns(textSegment: string): string {
@@ -265,12 +249,21 @@ function sanitizeAllowedHtml(rawHtml: string): string {
 }
 
 function buildHtmlFromPlainText(text: string): string {
-  const escaped = escapeHtml(text || '').replace(/\r\n/g, '\n');
-  const lines = escaped.split('\n');
+  if (!text) return '';
+  const converted = formatAllMathToUnicode(text);
+  const lines = converted.split(/\r?\n/);
   return lines
     .map((line) => {
-      const rendered = renderMathAndArabicInTextSegment(line);
-      return `<p>${rendered || '&nbsp;'}</p>`;
+      const trimmed = line.trim();
+      if (!trimmed) return '<p>&nbsp;</p>';
+      const isImportantEquation =
+        /^[A-Za-zα-ωΑ-Ω][A-Za-z0-9_]*\s*=\s*[^=]+$/.test(trimmed) &&
+        /[√∛+\-−±×÷/()²³⁴⁵⁶⁷⁸⁹]/.test(trimmed);
+      const rendered = wrapArabicRuns(escapeHtml(trimmed));
+      if (isImportantEquation) {
+        return `<p class="my-2 px-3 py-1.5 rounded-lg bg-slate-100/90 dark:bg-slate-800/80 font-medium text-slate-900 dark:text-white border-l-4 border-teal-500 font-sans tracking-wide text-sm sm:text-base">${rendered}</p>`;
+      }
+      return `<p>${rendered}</p>`;
     })
     .join('');
 }

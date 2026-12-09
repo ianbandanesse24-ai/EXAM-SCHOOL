@@ -28,8 +28,8 @@ export async function safeFetch(
   init?: RequestInit,
   options?: SafeFetchOptions
 ): Promise<Response> {
-  const maxRetries = Math.max(0, options?.retries ?? 1);
-  const retryDelayMs = options?.retryDelayMs ?? 700;
+  const maxRetries = Math.max(0, options?.retries ?? 3);
+  const retryDelayMs = options?.retryDelayMs ?? 800;
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {

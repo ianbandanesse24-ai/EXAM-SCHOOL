@@ -10,6 +10,7 @@ import mammoth from "mammoth";
 import { parseWordDocumentBuffer, isZipBuffer, isLegacyDocBuffer } from "./server/docQuestionParser";
 import { parsePdfQuestionsMultimodal } from "./server/pdfQuestionParser";
 import { generateWordQuestionTemplateBuffer } from "./server/wordTemplate";
+import { formatAllMathToUnicode } from "./server/mathToUnicode";
 
 dotenv.config();
 
@@ -413,11 +414,12 @@ async function startServer() {
           lastError = err;
           const errMsg = String(err?.message || err);
           const is503 = err?.status === 503 || /503|high demand|overloaded|spikes in demand/i.test(errMsg);
+          const isNetworkOrFetchErr = /fetch failed|networkerror|load failed|network request failed|err_connection|typeerror/i.test(errMsg);
 
-          // If transient 503 and first attempt on this model, wait briefly and retry
-          if (is503 && attempt === 0) {
-            console.info(`[Gemini Fallback] Model "${model}" mengalami lonjakan demand (503). Mencoba ulang dalam 800ms...`);
-            await waitMs(800);
+          // If transient 503 / fetch error and first attempt on this model, wait briefly and retry
+          if ((is503 || isNetworkOrFetchErr) && attempt === 0) {
+            console.info(`[Gemini Fallback] Model "${model}" mengalami kendala jaringan/demand sementara. Mencoba ulang dalam 1000ms...`);
+            await waitMs(1000);
             continue;
           }
 
@@ -947,6 +949,17 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
       ${useCache ? "Base the questions accurately on the cached reference material provided in context." : ""}
       ${verifiedWorkNotes ? `\nUse these Python Code-Execution verified calculations and solutions as the exact source of truth:\n"""\n${verifiedWorkNotes.slice(0, 12000)}\n"""\n` : ""}
       
+      Important rules for formulas and symbols (MANDATORY):
+      - DO NOT use '$' or '$$' for formulas.
+      - DO NOT output raw LaTeX codes like \\frac, \\sqrt, \\times, or ^{ }.
+      - Write formulas with directly readable Unicode symbols:
+        * Powers and indices: x², a³, H₂O, CO₂
+        * Operations: × ÷ ± − ≤ ≥ ≠ ≈
+        * Radicals & symbols: √ ∛ π θ α β Δ Σ ∠ ° ∞ →
+      - Simple fractions written as (a + b)/c with clear parentheses.
+      - Put important formulas on dedicated lines.
+      - Example: x = (−b ± √(b² − 4ac)) / 2a
+
       Important rules for graphics/charts:
       - If a question benefits from or refers to a quantitative plot, function graph, kinematics/physics curve, chemistry/economics curve, or statistical chart, set "needsIllustration": true and fill "illustrationHint" with the exact function/data specification, axis labels with units, title, and range (WITHOUT revealing the final answer).
       
@@ -993,7 +1006,7 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
         generateConfig.cachedContent = String(cachedContentName);
       } else {
         generateConfig.systemInstruction =
-          "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only.";
+          "You are an expert Indonesian school curriculum question bank generator and educator. Output strict JSON only. All math must be written using directly readable Unicode without dollar signs or raw LaTeX.";
       }
 
       const { response, modelUsed } = await generateContentWithModelFallback({
@@ -1005,6 +1018,18 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
       const cachedTokenCount = recordCacheUsage(response.usageMetadata);
       const text = response.text || "[]";
       let questions: any[] = safeParseJson(text, []);
+
+      if (Array.isArray(questions)) {
+        questions = questions.map((q: any) => ({
+          ...q,
+          question: formatAllMathToUnicode(q.question || ""),
+          options: Array.isArray(q.options)
+            ? q.options.map((opt: any) => formatAllMathToUnicode(String(opt || "")))
+            : q.options,
+          correctAnswer: formatAllMathToUnicode(q.correctAnswer || ""),
+          explanation: formatAllMathToUnicode(q.explanation || ""),
+        }));
+      }
 
       // Automatically build Python (matplotlib) charts for questions that need a graph
       if (Array.isArray(questions) && autoGenerateCharts && contextCachingConfig.codeExecutionEnabled) {

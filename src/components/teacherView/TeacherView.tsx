@@ -76,16 +76,18 @@ const DIFFICULTY_BADGE_CLASSES: Record<'Mudah' | 'Sedang' | 'Sulit', string> = {
 };
 
 const MATH_SYMBOL_SNIPPETS: Array<{ label: string; insert: string; title: string }> = [
-  { label: 'x²', insert: '$x^2$', title: 'Pangkat kuadrat' },
-  { label: 'xⁿ', insert: '$x^{n}$', title: 'Bilangan berpangkat umum' },
-  { label: '10⁻⁵', insert: '$10^{-5}$', title: 'Pangkat negatif' },
-  { label: 'xₙ', insert: '$x_{n}$', title: 'Indeks / subskrip' },
-  { label: '√', insert: '$\\sqrt{x}$', title: 'Akar kuadrat' },
-  { label: 'ⁿ√', insert: '$\\sqrt[3]{x}$', title: 'Akar pangkat n' },
-  { label: 'a/b', insert: '$\\frac{a}{b}$', title: 'Pecahan' },
+  { label: 'x²', insert: 'x²', title: 'Pangkat kuadrat' },
+  { label: 'x³', insert: 'x³', title: 'Pangkat tiga' },
+  { label: 'xⁿ', insert: 'xⁿ', title: 'Bilangan berpangkat n' },
+  { label: '10⁻⁵', insert: '10⁻⁵', title: 'Pangkat negatif' },
+  { label: 'x₁', insert: 'x₁', title: 'Indeks / subskrip' },
+  { label: '√', insert: '√(x)', title: 'Akar kuadrat' },
+  { label: '∛', insert: '∛(x)', title: 'Akar pangkat tiga' },
+  { label: '(a+b)/c', insert: '(a + b)/c', title: 'Pecahan dengan tanda kurung' },
   { label: '×', insert: '×', title: 'Kali' },
   { label: '÷', insert: '÷', title: 'Bagi' },
   { label: '±', insert: '±', title: 'Plus-minus' },
+  { label: '−', insert: '−', title: 'Minus' },
   { label: '≤', insert: '≤', title: 'Kurang dari sama dengan' },
   { label: '≥', insert: '≥', title: 'Lebih dari sama dengan' },
   { label: '≠', insert: '≠', title: 'Tidak sama dengan' },
@@ -94,8 +96,14 @@ const MATH_SYMBOL_SNIPPETS: Array<{ label: string; insert: string; title: string
   { label: 'π', insert: 'π', title: 'Pi' },
   { label: 'θ', insert: 'θ', title: 'Teta' },
   { label: 'α', insert: 'α', title: 'Alfa' },
+  { label: 'β', insert: 'β', title: 'Beta' },
   { label: 'Δ', insert: 'Δ', title: 'Delta' },
-  { label: 'H₂O', insert: '$\\ce{H2O}$', title: 'Rumus kimia (mhchem)' }
+  { label: 'Σ', insert: 'Σ', title: 'Sigma' },
+  { label: '∠', insert: '∠', title: 'Sudut' },
+  { label: '∞', insert: '∞', title: 'Tak terhingga' },
+  { label: '→', insert: '→', title: 'Panah / Reaksi' },
+  { label: 'H₂O', insert: 'H₂O', title: 'Rumus kimia air' },
+  { label: 'CO₂', insert: 'CO₂', title: 'Rumus kimia karbon dioksida' },
 ];
 
 const distributeWeights100 = <T extends { points: number }>(items: T[]): T[] => {
