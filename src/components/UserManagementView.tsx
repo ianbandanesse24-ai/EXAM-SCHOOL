@@ -15,6 +15,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
   const [formData, setFormData] = useState({
     name: '',
     email: '',
+    nip: '',
+    nisn: '',
+    subject: '',
     role: 'student' as User['role'],
     className: 'XII MIPA 1',
     school: 'SMA Negeri 1 Jakarta',
@@ -23,7 +26,17 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
 
   const filteredUsers = users.filter((u) => {
     if (selectedRole !== 'all' && u.role !== selectedRole) return false;
-    if (search && !u.name.toLowerCase().includes(search.toLowerCase()) && !u.email.toLowerCase().includes(search.toLowerCase())) return false;
+    const q = search.toLowerCase();
+    if (
+      q &&
+      !u.name.toLowerCase().includes(q) &&
+      !(u.email || '').toLowerCase().includes(q) &&
+      !(u.nip || '').toLowerCase().includes(q) &&
+      !(u.nisn || '').toLowerCase().includes(q) &&
+      !(u.subject || '').toLowerCase().includes(q)
+    ) {
+      return false;
+    }
     return true;
   });
 
@@ -31,12 +44,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
     e.preventDefault();
     const newUser: User = {
       id: `usr-${Date.now()}`,
-      name: formData.name,
-      email: formData.email,
+      name: formData.name.trim(),
+      email: formData.role === 'school_admin' || formData.role === 'developer' ? formData.email.trim() : '',
       role: formData.role,
-      className: formData.role === 'student' ? formData.className : undefined,
+      nip: formData.role === 'teacher' ? formData.nip.trim() : undefined,
+      nisn: formData.role === 'student' ? formData.nisn.trim() : undefined,
+      subject: formData.role === 'teacher' ? formData.subject.trim() : undefined,
+      className: formData.role === 'student' ? formData.className.trim() : undefined,
       school: formData.school,
       phone: formData.phone || '+62 812-0000-1111',
+      password: formData.role === 'teacher' ? 'guru123' : formData.role === 'student' ? 'siswa123' : 'admin123',
       avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150',
       status: 'active'
     };
@@ -45,6 +62,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
     setFormData({
       name: '',
       email: '',
+      nip: '',
+      nisn: '',
+      subject: '',
       role: 'student',
       className: 'XII MIPA 1',
       school: 'SMA Negeri 1 Jakarta',
@@ -112,7 +132,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
         <div className="relative w-full sm:w-64">
           <input
             type="text"
-            placeholder="Cari nama atau email..."
+            placeholder="Cari nama, NIP, NISN, atau mapel..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-800 rounded-xl pl-3 pr-8 py-2 text-xs text-slate-800 dark:text-slate-100 outline-none focus:border-teal-500"
@@ -145,11 +165,22 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
                 </span>
               </div>
 
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">{u.email}</p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5 font-mono">
+                {u.role === 'teacher'
+                  ? `NIP: ${u.nip || '-'}${u.subject ? ` · ${u.subject}` : ''}`
+                  : u.role === 'student'
+                  ? `NISN/NIS: ${u.nisn || '-'}`
+                  : u.email || '-'}
+              </p>
 
               <div className="flex items-center gap-2 text-[10px] text-slate-400 mt-1.5">
-                {u.className && <span className="font-semibold text-slate-600 dark:text-slate-300">{u.className}</span>}
-                <span>·</span>
+                {u.role === 'teacher' && u.subject && (
+                  <span className="font-semibold text-teal-600 dark:text-teal-300">{u.subject}</span>
+                )}
+                {u.role === 'student' && u.className && (
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">{u.className}</span>
+                )}
+                {(u.subject || u.className) && <span>·</span>}
                 <span className="truncate">{u.school || 'SMA Negeri 1 Jakarta'}</span>
               </div>
             </div>
@@ -181,18 +212,6 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
                 />
               </div>
 
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Email Sekolah</label>
-                <input
-                  type="email"
-                  required
-                  placeholder="rizky@student.sch.id"
-                  value={formData.email}
-                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                  className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
-                />
-              </div>
-
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Peran</label>
@@ -207,16 +226,75 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({ users, o
                   </select>
                 </div>
 
+                {formData.role === 'student' && (
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Kelas</label>
+                    <input
+                      type="text"
+                      required
+                      value={formData.className}
+                      onChange={(e) => setFormData({ ...formData, className: e.target.value })}
+                      className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {formData.role === 'teacher' && (
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Mata Pelajaran</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="misal: Matematika"
+                      value={formData.subject}
+                      onChange={(e) => setFormData({ ...formData, subject: e.target.value })}
+                      className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {formData.role === 'school_admin' && (
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Email Admin</label>
+                    <input
+                      type="email"
+                      required
+                      placeholder="admin@sekolah.sch.id"
+                      value={formData.email}
+                      onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                      className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {formData.role === 'teacher' && (
                 <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Kelas</label>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">NIP Guru (untuk Login)</label>
                   <input
                     type="text"
-                    value={formData.className}
-                    onChange={(e) => setFormData({ ...formData, className: e.target.value })}
-                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100"
+                    required
+                    placeholder="misal: 198204152010012004"
+                    value={formData.nip}
+                    onChange={(e) => setFormData({ ...formData, nip: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100 font-mono"
                   />
                 </div>
-              </div>
+              )}
+
+              {formData.role === 'student' && (
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">NISN / NIS Siswa (untuk Login)</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="misal: 0074512890"
+                    value={formData.nisn}
+                    onChange={(e) => setFormData({ ...formData, nisn: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-[#1E3340] border border-slate-200 dark:border-slate-700 rounded-lg p-2 text-slate-800 dark:text-slate-100 font-mono"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Nomor WhatsApp / Kontak</label>

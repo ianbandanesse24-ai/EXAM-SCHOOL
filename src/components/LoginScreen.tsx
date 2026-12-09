@@ -81,16 +81,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       id: 'teacher',
       label: 'Guru / Pengajar',
       icon: BookOpen,
-      userPlaceholder: 'NIP / Email Guru',
-      description: 'Pembuatan bank soal AI, manajemen ujian, dan pengawasan kamera langsung.',
+      userPlaceholder: 'Masukkan NIP Guru (cth: 198204152010012004)',
+      description: 'Masuk dengan NIP untuk pembuatan bank soal AI, manajemen ujian, dan monitoring mapel.',
       fallbackPass: 'guru123'
     },
     {
       id: 'student',
       label: 'Siswa',
       icon: GraduationCap,
-      userPlaceholder: 'NISN / Email Siswa',
-      description: 'Pengerjaan ujian terproteksi kamera & penguncian layar anti-nyontek.',
+      userPlaceholder: 'Masukkan NISN / NIS Siswa (cth: 0074512890)',
+      description: 'Masuk dengan NISN / NIS untuk pengerjaan ujian terproteksi kamera & anti-nyontek.',
       fallbackPass: 'siswa123'
     }
   ];
@@ -100,6 +100,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     ? allRoleTabs.filter((t) => t.id !== 'developer')
     : allRoleTabs;
 
+  const getLoginIdentifier = (acc: User | undefined, role: UserRole) => {
+    if (!acc) return '';
+    if (role === 'teacher') return acc.nip || acc.email || '';
+    if (role === 'student') return acc.nisn || acc.email || '';
+    return acc.email || acc.nip || '';
+  };
+
   // Sync default role and autofill credentials when switching between main portal & school URL
   useEffect(() => {
     const defaultRole: UserRole = activeSchoolTenant ? 'school_admin' : 'developer';
@@ -107,7 +114,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setErrorMessage(null);
     const demoAcc = getDemoAccountForRole(defaultRole);
     if (demoAcc) {
-      setUserInput(demoAcc.email);
+      setUserInput(getLoginIdentifier(demoAcc, defaultRole));
       setPasswordInput(demoAcc.password || (defaultRole === 'developer' ? 'Abiyan2025' : 'admin123'));
     } else {
       setUserInput('');
@@ -124,7 +131,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     const demoAcc = getDemoAccountForRole(role);
     const tab = allRoleTabs.find((t) => t.id === role)!;
     if (demoAcc) {
-      setUserInput(demoAcc.email);
+      setUserInput(getLoginIdentifier(demoAcc, role));
       setPasswordInput(demoAcc.password || tab.fallbackPass);
     } else {
       setUserInput('');
@@ -147,18 +154,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       // Find user matching role and identifier
       const matchedUser = users.find((u) => {
-        if (u.role !== selectedRole) return false;
+        if (u.role !== selectedRole || !cleanUser) return false;
 
-        const emailMatch = u.email.toLowerCase() === cleanUser;
-        const nipMatch = u.nip && u.nip.toLowerCase() === cleanUser;
-        const nisnMatch = u.nisn && u.nisn.toLowerCase() === cleanUser;
+        const nipMatch = Boolean(u.nip && u.nip.trim().toLowerCase() === cleanUser);
+        const nisnMatch = Boolean(u.nisn && u.nisn.trim().toLowerCase() === cleanUser);
+        const emailMatch = Boolean(u.email && u.email.trim().toLowerCase() === cleanUser);
 
+        if (selectedRole === 'teacher') return nipMatch || emailMatch;
+        if (selectedRole === 'student') return nisnMatch || emailMatch;
         return emailMatch || nipMatch || nisnMatch;
       });
 
       if (!matchedUser) {
         setIsLoading(false);
-        setErrorMessage(`User "${userInput}" tidak terdaftar sebagai ${currentTabConfig.label}. Silakan periksa kembali NIP/NISN/Email Anda.`);
+        const idHint =
+          selectedRole === 'teacher'
+            ? 'NIP Anda'
+            : selectedRole === 'student'
+            ? 'NISN / NIS Anda'
+            : 'NIP / Email Anda';
+        setErrorMessage(`User "${userInput}" tidak terdaftar sebagai ${currentTabConfig.label}. Silakan periksa kembali ${idHint}.`);
         return;
       }
 
@@ -184,7 +199,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const handleQuickFill = () => {
     if (currentDemoAccount) {
-      setUserInput(currentDemoAccount.email);
+      setUserInput(getLoginIdentifier(currentDemoAccount, selectedRole));
       setPasswordInput(currentDemoAccount.password || currentTabConfig.fallbackPass);
       setErrorMessage(null);
     }
@@ -404,7 +419,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                  {selectedRole === 'student' ? 'User : NISN / Email' : 'User : NIP / Email'}
+                  {selectedRole === 'student'
+                    ? 'NISN / NIS Siswa'
+                    : selectedRole === 'teacher'
+                    ? 'NIP Guru'
+                    : 'User : NIP / Email'}
                 </label>
                 <div className="relative flex items-center">
                   <input

@@ -434,13 +434,27 @@ function parseRunNode(runNode: OrderedNode, mediaByRelId: Map<string, string>): 
         html += escapeHtml(symChar);
       }
     } else if (tag === "w:drawing" || tag === "w:pict" || tag === "w:object") {
-      const relIds = collectEmbeddedRelIds(child);
+      const relIds = Array.from(new Set(collectEmbeddedRelIds(child)));
       for (const rId of relIds) {
         const dataUrl = mediaByRelId.get(rId);
         if (dataUrl) {
           images.push(dataUrl);
           html += `<img src="${dataUrl}" alt="Gambar Soal" class="exam-inline-img" />`;
-          break;
+        }
+      }
+    } else if (tag === "mc:AlternateContent") {
+      const altChildren = getChildren(child, "mc:AlternateContent");
+      const choiceNode = altChildren.find((c) => getTagName(c) === "mc:Choice");
+      const fallbackNode = altChildren.find((c) => getTagName(c) === "mc:Fallback");
+      const chosen = choiceNode || fallbackNode;
+      if (chosen) {
+        const relIds = Array.from(new Set(collectEmbeddedRelIds(chosen)));
+        for (const rId of relIds) {
+          const dataUrl = mediaByRelId.get(rId);
+          if (dataUrl) {
+            images.push(dataUrl);
+            html += `<img src="${dataUrl}" alt="Gambar Soal" class="exam-inline-img" />`;
+          }
         }
       }
     }
@@ -635,6 +649,16 @@ function parseParagraphNode(
         if (unicodeEq) {
           plain += ` ${unicodeEq} `;
           html += ` ${escapeHtml(unicodeEq)} `;
+        }
+      } else if (tag === "w:drawing" || tag === "w:pict" || tag === "w:object" || tag === "mc:AlternateContent") {
+        flushPendingVert();
+        const relIds = Array.from(new Set(collectEmbeddedRelIds(child)));
+        for (const rId of relIds) {
+          const dataUrl = mediaByRelId.get(rId);
+          if (dataUrl) {
+            images.push(dataUrl);
+            html += `<img src="${dataUrl}" alt="Gambar Soal" class="exam-inline-img" />`;
+          }
         }
       } else if (tag === "w:hyperlink" || tag === "w:smartTag" || tag === "w:ins" || tag === "w:sdt" || tag === "w:sdtContent") {
         processChildNodes(getChildren(child, tag));
@@ -1023,6 +1047,10 @@ export async function parseWordDocumentBuffer(params: {
       const relsParsed = xmlParser.parse(relsXml) as OrderedNode[];
       const relsRoot = relsParsed.find((n) => Object.prototype.hasOwnProperty.call(n, "Relationships"));
       const relNodes = relsRoot ? getChildren(relsRoot, "Relationships") : [];
+      const zipEntriesLower = new Map<string, string>();
+      for (const entryName of Object.keys(zip.files)) {
+        zipEntriesLower.set(entryName.toLowerCase(), entryName);
+      }
       let mediaIdx = 0;
       for (const rn of relNodes) {
         if (getTagName(rn) !== "Relationship") continue;
@@ -1031,13 +1059,38 @@ export async function parseWordDocumentBuffer(params: {
         const target = String(attrs["@_Target"] || "");
         const type = String(attrs["@_Type"] || "");
         if (!id || !target) continue;
-        if (type.includes("image") || target.startsWith("media/")) {
-          const cleanTarget = target.replace(/^\/+/, "");
-          const zipPath = cleanTarget.startsWith("word/") ? cleanTarget : `word/${cleanTarget}`;
-          const mediaEntry = zip.file(zipPath);
+        const looksLikeImage =
+          type.includes("image") ||
+          target.includes("media/") ||
+          /\.(png|jpe?g|gif|webp|bmp|tiff?|svg|wmf|emf)$/i.test(target);
+        if (looksLikeImage) {
+          const normalizedTarget = target
+            .replace(/\\/g, "/")
+            .replace(/^\.\.\//, "")
+            .replace(/^\/+/, "");
+          const candidatePaths = [
+            normalizedTarget.startsWith("word/") ? normalizedTarget : `word/${normalizedTarget}`,
+            normalizedTarget,
+          ];
+          let mediaEntry: JSZip.JSZipObject | null = null;
+          let resolvedPath = candidatePaths[0];
+          for (const cand of candidatePaths) {
+            const exact = zip.file(cand);
+            if (exact) {
+              mediaEntry = exact;
+              resolvedPath = cand;
+              break;
+            }
+            const ciName = zipEntriesLower.get(cand.toLowerCase());
+            if (ciName && zip.file(ciName)) {
+              mediaEntry = zip.file(ciName);
+              resolvedPath = ciName;
+              break;
+            }
+          }
           if (mediaEntry) {
             const mediaBuf = await mediaEntry.async("nodebuffer");
-            const dataUrl = await normalizeMediaFile(mediaBuf, zipPath, tmpMediaDir, ++mediaIdx);
+            const dataUrl = await normalizeMediaFile(mediaBuf, resolvedPath, tmpMediaDir, ++mediaIdx);
             if (dataUrl) {
               mediaByRelId.set(id, dataUrl);
               extractedImagesCount += 1;
@@ -1287,9 +1340,12 @@ export async function parseWordDocumentBuffer(params: {
         }
 
         if (!isOptionTable) {
-          // Preserve full HTML table (including merged cells) in exact document order!
+          // Preserve full HTML table (including merged cells) and any images inside table cells!
           current.bodyHtmlParts.push(blk.html);
           current.bodyPlainParts.push(`[Tabel:\n${blk.plain}\n]`);
+          if (blk.images.length > 0) {
+            current.bodyImages.push(...blk.images);
+          }
         }
       }
     }

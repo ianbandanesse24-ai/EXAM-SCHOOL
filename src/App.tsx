@@ -72,7 +72,7 @@ const mergeById = <T extends { id: string }>(local: T[], remote: T[]): T[] => {
 
 const ensureDeveloperUser = (list: User[]): User[] => {
   const hasDev = list.some(
-    (u) => u.role === 'developer' && u.email.toLowerCase() === MOCK_USERS[0].email.toLowerCase()
+    (u) => u.role === 'developer' && (u.email || '').toLowerCase() === (MOCK_USERS[0].email || '').toLowerCase()
   );
   return hasDev ? list : [MOCK_USERS[0], ...list];
 };

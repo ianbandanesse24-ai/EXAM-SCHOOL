@@ -96,7 +96,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-emerald-400 border-2 border-[#1B3644] rounded-full"></span>
           </div>
           <h3 className="font-semibold text-sm text-white tracking-wide truncate max-w-[200px]">{currentUser.name}</h3>
-          <p className="text-[11px] text-[#8FA7B5] mt-0.5 truncate max-w-[200px]">{currentUser.email}</p>
+          <p className="text-[11px] text-[#8FA7B5] mt-0.5 truncate max-w-[200px]">
+            {currentUser.role === 'teacher'
+              ? `NIP: ${currentUser.nip || '-'}${currentUser.subject ? ` · ${currentUser.subject}` : ''}`
+              : currentUser.role === 'student'
+              ? `NISN/NIS: ${currentUser.nisn || '-'}${currentUser.className ? ` · ${currentUser.className}` : ''}`
+              : currentUser.email || currentUser.nip || ''}
+          </p>
           <span className="mt-2 text-[10px] font-semibold tracking-wider uppercase px-2.5 py-0.5 rounded-full bg-white/10 text-teal-200">
             {currentUser.role === 'developer' 
               ? 'Super Admin Platform' 

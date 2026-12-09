@@ -40,6 +40,11 @@ import {
   ImageLightbox,
   ZoomableQuestionImage
 } from '../RichContentRenderer';
+import {
+  renderQuestionFilePages,
+  isImageQuestionFile,
+  isPdfQuestionFile
+} from '../../utils/pdfClientRenderer';
 
 interface TeacherViewProps {
   currentUser: User;
@@ -62,6 +67,8 @@ interface PdfDraftQuestion extends Question {
 }
 
 const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
+const hasInlineImageInHtml = (richHtml?: string, imgSrc?: string): boolean =>
+  Boolean(richHtml && imgSrc && richHtml.includes(imgSrc));
 
 const DIFFICULTY_WEIGHT_FACTORS: Record<'Mudah' | 'Sedang' | 'Sulit', number> = {
   Mudah: 1,
@@ -237,7 +244,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [editGeneratingImg, setEditGeneratingImg] = useState(false);
 
   // Manual Question Form
-  const [mSubject, setMSubject] = useState('Matematika Peminatan');
+  const teacherSubjectDefault = currentUser.subject?.trim() || 'Matematika Peminatan';
+  const [mSubject, setMSubject] = useState(teacherSubjectDefault);
   const [mTopic, setMTopic] = useState('Geometri & Trigonometri');
   const [mGrade, setMGrade] = useState('XII');
   const [mCognitive, setMCognitive] = useState<CognitiveLevel>('C3 (Menerapkan)');
@@ -256,7 +264,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   // File Upload & Extraction States (.docx, .doc, .pdf)
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
-  const [pdfSubject, setPdfSubject] = useState('Matematika Peminatan');
+  const [pdfSubject, setPdfSubject] = useState(teacherSubjectDefault);
   const [pdfGrade, setPdfGrade] = useState('XII');
   const [isParsingPdf, setIsParsingPdf] = useState(false);
   const [pdfDrafts, setPdfDrafts] = useState<PdfDraftQuestion[]>([]);
@@ -265,7 +273,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   const [uploadSourceMeta, setUploadSourceMeta] = useState<{ format?: string; detail?: string } | null>(null);
 
   // AI Generator Form
-  const [subject, setSubject] = useState('Matematika Peminatan');
+  const [subject, setSubject] = useState(teacherSubjectDefault);
   const [topic, setTopic] = useState('Turunan Fungsi & Integral Vektor');
   const [grade, setGrade] = useState('XII');
   const [cognitiveLevel, setCognitiveLevel] = useState<CognitiveLevel>('C4 (Menganalisis)');
@@ -337,9 +345,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     loadActiveCaches();
   }, []);
 
+  React.useEffect(() => {
+    const subj = currentUser.subject?.trim();
+    if (subj) {
+      setMSubject(subj);
+      setPdfSubject(subj);
+      setSubject(subj);
+      setExamTitle(`Ujian Akhir Semester: ${subj}`);
+    }
+  }, [currentUser.id, currentUser.subject]);
+
   // Create Exam Form
   const [showCreateExamModal, setShowCreateExamModal] = useState(false);
-  const [examTitle, setExamTitle] = useState('Ujian Akhir Semester: Matematika Peminatan');
+  const [examTitle, setExamTitle] = useState(`Ujian Akhir Semester: ${teacherSubjectDefault}`);
   const [examDuration, setExamDuration] = useState(90);
   const [examPassingScore, setExamPassingScore] = useState(75);
   const [shuffleQuestions, setShuffleQuestions] = useState(true);
@@ -407,17 +425,22 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
     };
   };
 
-  // ===================== FILE UPLOAD (.DOCX / .DOC / .PDF) PARSER HANDLERS =====================
+  // ===================== FILE UPLOAD (.DOCX / .DOC / .PDF / GAMBAR) PARSER HANDLERS =====================
   const handleSelectPdfFile = (file: File | null) => {
     if (!file) return;
     const lowerName = file.name.toLowerCase();
-    const isAllowedExt = lowerName.endsWith('.pdf') || lowerName.endsWith('.docx') || lowerName.endsWith('.doc');
+    const isAllowedExt =
+      lowerName.endsWith('.pdf') ||
+      lowerName.endsWith('.docx') ||
+      lowerName.endsWith('.doc') ||
+      /\.(png|jpe?g|webp|gif|bmp)$/i.test(lowerName);
     const isAllowedMime =
       file.type === 'application/pdf' ||
       file.type === 'application/msword' ||
-      file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      file.type.startsWith('image/');
     if (!isAllowedExt && !isAllowedMime) {
-      showToast('error', 'Format file tidak didukung. Unggah file Word (.docx, .doc) atau PDF (.pdf).');
+      showToast('error', 'Format file tidak didukung. Unggah file Word (.docx, .doc), PDF (.pdf), atau Gambar soal (.png, .jpg, .webp).');
       return;
     }
     if (file.size === 0) {
@@ -434,7 +457,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
 
   const handleParsePdf = async () => {
     if (!pdfFile) {
-      showToast('error', 'Pilih file soal (.docx, .doc, atau .pdf) terlebih dahulu.');
+      showToast('error', 'Pilih file soal (.docx, .doc, .pdf, atau gambar) terlebih dahulu.');
       return;
     }
     setIsParsingPdf(true);
@@ -448,14 +471,26 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         reader.readAsDataURL(pdfFile);
       });
 
+      let renderedPages: { pageImages: string[]; extractedText: string; pageCount: number } | null = null;
+      if (isPdfQuestionFile(pdfFile) || isImageQuestionFile(pdfFile)) {
+        try {
+          renderedPages = await renderQuestionFilePages(pdfFile);
+        } catch (renderErr) {
+          console.warn('Client canvas page render failed, falling back to server-only parse:', renderErr);
+        }
+      }
+
       const response = await fetch('/api/gemini/parse-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fileBase64: base64File,
           fileName: pdfFile.name,
+          mimeType: pdfFile.type,
           subject: pdfSubject,
-          grade: pdfGrade
+          grade: pdfGrade,
+          pageImages: renderedPages?.pageImages,
+          extractedText: renderedPages?.extractedText
         })
       });
 
@@ -477,8 +512,8 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
           : data.sourceFormat === 'docx'
           ? 'Word .docx (OOXML + OMML)'
           : data.sourceFormat === 'pdf_scan'
-          ? 'PDF Scan (OCR Vision + Crop)'
-          : 'PDF Teks';
+          ? 'PDF/Gambar Scan (OCR Vision + Crop)'
+          : 'PDF Teks (OCR + Crop Gambar)';
       const detailParts: string[] = [];
       if (data.extractedImagesCount > 0) detailParts.push(`${data.extractedImagesCount} gambar/persamaan diekstrak`);
       if (data.croppedRegionsCount > 0) detailParts.push(`${data.croppedRegionsCount} area gambar dipotong`);
@@ -1239,7 +1274,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 <input
                   ref={pdfInputRef}
                   type="file"
-                  accept=".docx,.doc,.pdf,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  accept=".docx,.doc,.pdf,.png,.jpg,.jpeg,.webp,image/*,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                   className="hidden"
                   onChange={(e) => handleSelectPdfFile(e.target.files?.[0] || null)}
                 />
@@ -1256,9 +1291,9 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                 ) : (
                   <div>
                     <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                      Klik atau seret file (.docx, .doc, .pdf)
+                      Klik atau seret file (.docx, .doc, .pdf, atau Foto/Gambar)
                     </p>
-                    <p className="text-[11px] text-slate-400">Maksimal 25 MB · PG (A–E), Menjodohkan, Isian, Uraian</p>
+                    <p className="text-[11px] text-slate-400">Maksimal 25 MB · PG (A–E), Menjodohkan, Isian, Uraian + Crop Gambar</p>
                   </div>
                 )}
               </div>
@@ -1536,19 +1571,29 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                 onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
                               />
 
-                              {(draft.imageUrl || draft.croppedAreaImageUrl) && (
+                              {draft.imageUrl && !hasInlineImageInHtml(draft.richHtml, draft.imageUrl) && (
                                 <div className="pt-1">
                                   <ZoomableQuestionImage
-                                    src={draft.imageUrl || draft.croppedAreaImageUrl || ''}
-                                    caption={
-                                      draft.imageCaption ||
-                                      (draft.croppedAreaImageUrl ? 'Potongan Area Soal (Scan Fallback)' : undefined)
-                                    }
+                                    src={draft.imageUrl}
+                                    caption={draft.imageCaption || 'Gambar Soal'}
                                     maxHeightClass="max-h-56"
                                     onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
                                   />
                                 </div>
                               )}
+
+                              {draft.croppedAreaImageUrl &&
+                                draft.croppedAreaImageUrl !== draft.imageUrl &&
+                                !hasInlineImageInHtml(draft.richHtml, draft.croppedAreaImageUrl) && (
+                                  <div className="pt-1">
+                                    <ZoomableQuestionImage
+                                      src={draft.croppedAreaImageUrl}
+                                      caption="Potongan Area Soal (Scan)"
+                                      maxHeightClass="max-h-56"
+                                      onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                    />
+                                  </div>
+                                )}
 
                               {draft.options && draft.options.length > 0 && (
                                 <div className="space-y-2 pt-1">
@@ -2059,17 +2104,41 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           </div>
                         </div>
 
-                        <div className="text-xs text-slate-800 dark:text-slate-100">
+                        <div className="text-xs text-slate-800 dark:text-slate-100 space-y-2">
                           <RichContentRenderer
                             text={q.question}
                             richHtml={q.richHtml}
                             onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
                           />
+                          {q.imageUrl && !hasInlineImageInHtml(q.richHtml, q.imageUrl) && (
+                            <div className="pt-1">
+                              <ZoomableQuestionImage
+                                src={q.imageUrl}
+                                caption={q.imageCaption || 'Gambar Soal'}
+                                maxHeightClass="max-h-52"
+                                onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                              />
+                            </div>
+                          )}
+                          {q.croppedAreaImageUrl &&
+                            q.croppedAreaImageUrl !== q.imageUrl &&
+                            !hasInlineImageInHtml(q.richHtml, q.croppedAreaImageUrl) && (
+                              <div className="pt-1">
+                                <ZoomableQuestionImage
+                                  src={q.croppedAreaImageUrl}
+                                  caption="Potongan Area Dokumen Asli"
+                                  maxHeightClass="max-h-52"
+                                  onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                />
+                              </div>
+                            )}
                         </div>
 
                         {q.options && q.options.length > 0 ? (
                           <div className="flex flex-wrap gap-1.5 pt-1">
                             {q.options.map((opt, oIdx) => {
+                              const optImg = q.optionImages?.[oIdx];
+                              const optHtml = q.optionRichHtml?.[oIdx];
                               const isKey =
                                 Boolean(opt) &&
                                 Boolean(q.correctAnswer) &&
@@ -2083,7 +2152,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                       onUpdateQuestion({ ...q, correctAnswer: opt });
                                     }
                                   }}
-                                  className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors ${
                                     isKey
                                       ? 'bg-emerald-600 text-white border-emerald-600 font-bold'
                                       : 'bg-white dark:bg-[#1E3340] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-emerald-400'
@@ -2091,7 +2160,28 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                                   title="Klik untuk memilih jawaban ini sebagai kunci"
                                 >
                                   <span className="font-bold">{String.fromCharCode(65 + oIdx)}.</span>
-                                  <RichContentRenderer text={opt} className="inline-block" />
+                                  <div className="flex flex-col items-start gap-1 text-left">
+                                    <RichContentRenderer
+                                      text={opt}
+                                      richHtml={optHtml || undefined}
+                                      className="inline-block"
+                                      onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
+                                    />
+                                    {optImg && (
+                                      <img
+                                        src={optImg}
+                                        alt={`Gambar Opsi ${String.fromCharCode(65 + oIdx)}`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setLightboxImage({
+                                            src: optImg,
+                                            caption: `Gambar Opsi ${String.fromCharCode(65 + oIdx)}`
+                                          });
+                                        }}
+                                        className="max-h-16 rounded border border-slate-300 bg-white p-0.5 object-contain cursor-zoom-in"
+                                      />
+                                    )}
+                                  </div>
                                   {isKey && <span>✓</span>}
                                 </button>
                               );
@@ -2757,10 +2847,10 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   </div>
                 </div>
 
-                {editingQuestion.imageUrl && (
+                {(editingQuestion.imageUrl || editingQuestion.croppedAreaImageUrl) && (
                   <div className="flex items-start gap-3">
                     <img
-                      src={editingQuestion.imageUrl}
+                      src={editingQuestion.imageUrl || editingQuestion.croppedAreaImageUrl}
                       alt="Preview"
                       className="max-h-36 rounded-lg border bg-white object-contain"
                     />
@@ -2780,6 +2870,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           setEditingQuestion({
                             ...editingQuestion,
                             imageUrl: undefined,
+                            croppedAreaImageUrl: undefined,
                             imageCaption: undefined
                           })
                         }
@@ -2798,42 +2889,52 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {editingQuestion.options.map((opt, idx) => {
                       const isCorrect = opt === editingQuestion.correctAnswer;
+                      const optImg = editingQuestion.optionImages?.[idx];
                       return (
                         <div
                           key={idx}
-                          className={`flex items-center gap-1.5 p-1.5 rounded-lg border ${
+                          className={`p-1.5 rounded-lg border space-y-1.5 ${
                             isCorrect
                               ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400'
                               : 'bg-slate-50 dark:bg-[#1E3340] border-slate-200 dark:border-slate-700'
                           }`}
                         >
-                          <input
-                            type="text"
-                            value={opt}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              const nextOpts = [...(editingQuestion.options || [])];
-                              const wasCorrect = editingQuestion.correctAnswer === opt;
-                              nextOpts[idx] = nextVal;
-                              setEditingQuestion({
-                                ...editingQuestion,
-                                options: nextOpts,
-                                ...(wasCorrect ? { correctAnswer: nextVal } : {})
-                              });
-                            }}
-                            className="flex-1 bg-transparent text-[11px] outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setEditingQuestion({ ...editingQuestion, correctAnswer: opt })
-                            }
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                              isCorrect ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-700'
-                            }`}
-                          >
-                            {isCorrect ? '✓ Kunci' : 'Pilih'}
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={opt}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                const nextOpts = [...(editingQuestion.options || [])];
+                                const wasCorrect = editingQuestion.correctAnswer === opt;
+                                nextOpts[idx] = nextVal;
+                                setEditingQuestion({
+                                  ...editingQuestion,
+                                  options: nextOpts,
+                                  ...(wasCorrect ? { correctAnswer: nextVal } : {})
+                                });
+                              }}
+                              className="flex-1 bg-transparent text-[11px] outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingQuestion({ ...editingQuestion, correctAnswer: opt })
+                              }
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                isCorrect ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-700'
+                              }`}
+                            >
+                              {isCorrect ? '✓ Kunci' : 'Pilih'}
+                            </button>
+                          </div>
+                          {optImg && (
+                            <img
+                              src={optImg}
+                              alt={`Gambar Opsi ${String.fromCharCode(65 + idx)}`}
+                              className="max-h-16 rounded border bg-white object-contain p-0.5"
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -3050,12 +3151,19 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
                           }}
                           className="cursor-pointer"
                         />
+                        {(q.imageUrl || q.croppedAreaImageUrl) && (
+                          <img
+                            src={q.imageUrl || q.croppedAreaImageUrl}
+                            alt={`Gambar Soal #${idx + 1}`}
+                            className="w-10 h-10 object-contain bg-white rounded border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        )}
                         <div className="flex-1 min-w-0">
                           <p className="text-[11px] font-medium truncate">
                             #{idx + 1} · {q.question}
                           </p>
                           <p className="text-[10px] text-slate-400 truncate">
-                            {q.subject || 'Umum'} · Kunci: {q.correctAnswer || 'Kosong'} {q.imageUrl ? '· Bergambar' : ''}
+                            {q.subject || 'Umum'} · Kunci: {q.correctAnswer || 'Kosong'} {(q.imageUrl || q.croppedAreaImageUrl) ? '· Bergambar' : ''}
                           </p>
                         </div>
                         <select

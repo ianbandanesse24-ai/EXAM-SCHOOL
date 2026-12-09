@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Cpu, Plus, FileText, Sparkles, CheckCircle, AlertCircle, Trash2, Edit3, Shield } from 'lucide-react';
 import { Exam, Question } from '../types';
 import { safeFetch, safeParseResponseJson } from '../utils/safeFetchJson';
+import { RichContentRenderer, ZoomableQuestionImage, ImageLightbox } from './RichContentRenderer';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -22,6 +23,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ exams, onAdd
   const [examTitle, setExamTitle] = useState('Ujian Harian: Turunan Trigonometri');
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; caption?: string } | null>(null);
 
   const handleGenerateQuestions = async () => {
     setIsGenerating(true);
@@ -274,14 +276,40 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ exams, onAdd
                         Soal #{idx + 1} ({q.type}) · {q.points} Poin
                       </span>
                     </div>
-                    <p className="font-semibold text-slate-900">{q.question}</p>
+                    <RichContentRenderer
+                      text={q.question}
+                      richHtml={q.richHtml}
+                      className="font-semibold text-slate-900"
+                      onImageClick={(src, alt) => setLightboxImage({ src, caption: alt })}
+                    />
+                    {(q.imageUrl || q.croppedAreaImageUrl) && (
+                      <div className="pt-1">
+                        <ZoomableQuestionImage
+                          src={q.imageUrl || q.croppedAreaImageUrl || ''}
+                          caption={q.imageCaption || 'Gambar Soal'}
+                          maxHeightClass="max-h-52"
+                          onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                        />
+                      </div>
+                    )}
                     {q.options && q.options.length > 0 && (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
-                        {q.options.map((opt, oIdx) => (
-                          <div key={oIdx} className={`p-2.5 rounded-xl text-xs font-medium border ${opt === q.correctAnswer ? 'bg-emerald-50 border-emerald-300 text-emerald-900' : 'bg-white border-slate-200 text-slate-700'}`}>
-                            {String.fromCharCode(65 + oIdx)}. {opt}
-                          </div>
-                        ))}
+                        {q.options.map((opt, oIdx) => {
+                          const optImg = q.optionImages?.[oIdx];
+                          return (
+                            <div key={oIdx} className={`p-2.5 rounded-xl text-xs font-medium border space-y-1.5 ${opt === q.correctAnswer ? 'bg-emerald-50 border-emerald-300 text-emerald-900' : 'bg-white border-slate-200 text-slate-700'}`}>
+                              <div>{String.fromCharCode(65 + oIdx)}. {opt}</div>
+                              {optImg && (
+                                <ZoomableQuestionImage
+                                  src={optImg}
+                                  caption={`Gambar Opsi ${String.fromCharCode(65 + oIdx)}`}
+                                  maxHeightClass="max-h-28"
+                                  onZoom={(src, cap) => setLightboxImage({ src, caption: cap })}
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     <div className="p-3 bg-white rounded-xl text-xs text-slate-600 border border-slate-100">
@@ -295,6 +323,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({ exams, onAdd
           )}
         </div>
       )}
+      <ImageLightbox
+        imageUrl={lightboxImage?.src || null}
+        caption={lightboxImage?.caption}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

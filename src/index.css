@@ -50,8 +50,8 @@
     border-radius: 0.5rem;
     background: #ffffff;
     padding: 0.25rem;
-    margin: 0.35rem 0;
-    display: inline-block;
+    margin: 0.5rem 0;
+    display: block;
     cursor: zoom-in;
     object-fit: contain;
     border: 1px solid rgba(148, 163, 184, 0.35);

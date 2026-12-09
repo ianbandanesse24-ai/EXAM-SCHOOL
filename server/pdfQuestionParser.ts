@@ -65,6 +65,9 @@ export async function parsePdfQuestionsMultimodal(params: {
   fileName: string;
   subject: string;
   grade: string;
+  preRenderedPageImages?: string[];
+  clientExtractedText?: string;
+  isImageFile?: boolean;
   generateContentWithModelFallback: (opts: {
     ai: GoogleGenAI;
     contents: any;
@@ -85,6 +88,9 @@ export async function parsePdfQuestionsMultimodal(params: {
     fileName,
     subject,
     grade,
+    preRenderedPageImages = [],
+    clientExtractedText = "",
+    isImageFile = false,
     generateContentWithModelFallback,
     safeParseJson,
   } = params;
@@ -92,43 +98,69 @@ export async function parsePdfQuestionsMultimodal(params: {
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "examguard-pdf-"));
 
   try {
-    const pdfPath = path.join(tmpDir, "source.pdf");
-    await fs.promises.writeFile(pdfPath, pdfBuffer);
-
-    // 1. Inspect text layer via pdftotext to distinguish text PDF vs scanned PDF
-    let extractedText = "";
-    try {
-      const { stdout } = await execFileAsync("pdftotext", ["-layout", pdfPath, "-"], {
-        timeout: 15000,
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      extractedText = (stdout || "").trim();
-    } catch {
-      extractedText = "";
-    }
-
-    // 2. Render PDF pages to high-res PNGs via pdftoppm for visual OCR (optional/fallback if pdftoppm is available)
+    let extractedText = (clientExtractedText || "").trim();
     let pageFiles: string[] = [];
-    try {
-      const pagePrefix = path.join(tmpDir, "page");
-      await execFileAsync("pdftoppm", ["-png", "-r", "180", pdfPath, pagePrefix], {
-        timeout: 45000,
-      });
 
-      pageFiles = (await fs.promises.readdir(tmpDir))
-        .filter((f) => /^page-\d+\.png$/i.test(f))
-        .sort((a, b) => {
-          const na = parseInt(a.match(/\d+/)?.[0] || "0", 10);
-          const nb = parseInt(b.match(/\d+/)?.[0] || "0", 10);
-          return na - nb;
-        })
-        .map((f) => path.join(tmpDir, f));
-    } catch {
-      pageFiles = [];
+    if (isImageFile) {
+      // Single uploaded photo/screenshot of exam question(s)
+      const page1Path = path.join(tmpDir, "page-1.png");
+      const pngBuf = await sharp(pdfBuffer).png({ compressionLevel: 8 }).toBuffer().catch(() => pdfBuffer);
+      await fs.promises.writeFile(page1Path, pngBuf);
+      pageFiles = [page1Path];
+    } else {
+      const pdfPath = path.join(tmpDir, "source.pdf");
+      await fs.promises.writeFile(pdfPath, pdfBuffer);
+
+      // 1. Inspect text layer via pdftotext if available (fallback to clientExtractedText from pdf.js)
+      if (!extractedText) {
+        try {
+          const { stdout } = await execFileAsync("pdftotext", ["-layout", pdfPath, "-"], {
+            timeout: 15000,
+            maxBuffer: 10 * 1024 * 1024,
+          });
+          extractedText = (stdout || "").trim();
+        } catch {
+          extractedText = "";
+        }
+      }
+
+      // 2. Render PDF pages via pdftoppm if available, otherwise decode browser-rendered PNGs from pdf.js!
+      try {
+        const pagePrefix = path.join(tmpDir, "page");
+        await execFileAsync("pdftoppm", ["-png", "-r", "180", pdfPath, pagePrefix], {
+          timeout: 45000,
+        });
+
+        pageFiles = (await fs.promises.readdir(tmpDir))
+          .filter((f) => /^page-\d+\.png$/i.test(f))
+          .sort((a, b) => {
+            const na = parseInt(a.match(/\d+/)?.[0] || "0", 10);
+            const nb = parseInt(b.match(/\d+/)?.[0] || "0", 10);
+            return na - nb;
+          })
+          .map((f) => path.join(tmpDir, f));
+      } catch {
+        pageFiles = [];
+      }
+
+      if (pageFiles.length === 0 && Array.isArray(preRenderedPageImages) && preRenderedPageImages.length > 0) {
+        for (let i = 0; i < Math.min(preRenderedPageImages.length, 15); i++) {
+          const rawDataUrl = String(preRenderedPageImages[i] || "");
+          const commaIdx = rawDataUrl.indexOf(",");
+          const b64 = commaIdx >= 0 ? rawDataUrl.slice(commaIdx + 1) : rawDataUrl;
+          if (!b64) continue;
+          const imgBuf = Buffer.from(b64, "base64");
+          if (imgBuf.length === 0) continue;
+          const normalizedPng = await sharp(imgBuf).png({ compressionLevel: 8 }).toBuffer().catch(() => imgBuf);
+          const outPath = path.join(tmpDir, `page-${i + 1}.png`);
+          await fs.promises.writeFile(outPath, normalizedPng);
+          pageFiles.push(outPath);
+        }
+      }
     }
 
     const pageCount = pageFiles.length || 1;
-    const isScannedPdf = extractedText.replace(/\s+/g, "").length < pageCount * 60;
+    const isScannedPdf = isImageFile || extractedText.replace(/\s+/g, "").length < pageCount * 60;
     const sourceFormat: "pdf_text" | "pdf_scan" = isScannedPdf ? "pdf_scan" : "pdf_text";
 
     // Build multimodal parts: attach rendered page PNGs if available, otherwise fallback to PDF inlineData
@@ -155,8 +187,8 @@ export async function parsePdfQuestionsMultimodal(params: {
     }
 
     const tStartPdf = Date.now();
-    const prompt = `Ekstrak SELURUH butir soal ujian dari gambar halaman PDF "${fileName}" (Mapel: "${subject}", Kelas: "${grade}").
-${extractedText ? `\nTeks PDF:\n"""\n${extractedText.slice(0, 14000)}\n"""\n` : "\nPDF ini hasil SCAN. Baca semua teks, angka, tabel, simbol, dan rumus dengan OCR.\n"}
+    const prompt = `Ekstrak SELURUH butir soal ujian dari gambar halaman dokumen "${fileName}" (Mapel: "${subject}", Kelas: "${grade}").
+${extractedText ? `\nTeks PDF:\n"""\n${extractedText.slice(0, 14000)}\n"""\n` : "\nDokumen ini berupa gambar/hasil SCAN. Baca semua teks, angka, tabel, simbol, gambar, grafik, diagram, dan rumus dengan OCR secara teliti.\n"}
 
 ATURAN WAJIB:
 1. Urutan soal persis seperti dokumen (nomor 1, 2, 3, ...).
@@ -177,11 +209,13 @@ ATURAN WAJIB:
 5. Pilihan ganda: masukkan opsi A-E ke array "options" (tanpa awalan "A. "), pertahankan rumus/pangkat dalam format Unicode bersih di setiap opsi.
 6. KUNCI JAWABAN: Ekstrak "correctAnswer" HANYA jika tertulis eksplisit di dokumen. DILARANG MENEBAK! Jika tidak ada kunci, isi "".
 7. BOBOT & KESULITAN: Ekstrak "points" (angka) jika tertulis, selain itu 0. Isi "difficulty": "Mudah", "Sedang", atau "Sulit" jika tercantum (bawaan "Sedang").
-8. KOORDINAT GAMBAR/GRAFIK (integer 0-1000 skala halaman: [ymin, xmin, ymax, xmax]):
-   - "pageNumber": halaman 1..${maxPagesToSend}.
-   - "questionBox": [ymin, xmin, ymax, xmax] area penuh soal.
-   - "diagramBox": [ymin, xmin, ymax, xmax] HANYA jika soal punya grafik/diagram/gambar (atau null jika tidak ada).
-   - "optionBoxStrings": array string "ymin,xmin,ymax,xmax" sejajar "options" HANYA untuk opsi bergambar (atau [] jika semua opsi teks).
+8. WAJIB EKSTRAK GAMBAR/GRAFIK/DIAGRAM/FOTO (integer 0-1000 skala halaman: [ymin, xmin, ymax, xmax]):
+   - "pageNumber": nomor halaman 1..${Math.max(1, maxPagesToSend)}.
+   - "hasImage": true jika soal memiliki gambar, foto, grafik, diagram, peta, sketsa bangun datar/ruang, rangkaian listrik, grafik fungsi, atau ilustrasi visual apapun (false jika hanya teks).
+   - "diagramBox": [ymin, xmin, ymax, xmax] WAJIB DIISI jika hasImage = true! Lingkupi seluruh gambar beserta label angka/huruf/sumbu di sekitar gambar (atau null jika hasImage = false).
+   - "questionBox": [ymin, xmin, ymax, xmax] area penuh soal beserta gambarnya.
+   - "optionBoxStrings": array string "ymin,xmin,ymax,xmax" sejajar "options" HANYA untuk opsi yang berbentuk gambar/grafik (atau [] jika semua opsi teks).
+   - "imageCaption": deskripsi singkat gambar pada soal jika hasImage = true.
    - "ocrFailed": true HANYA jika teks/rumus buram atau gagal dibaca akurat.
 
 FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
@@ -190,12 +224,13 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
     "number": 1,
     "type": "multiple_choice",
     "difficulty": "Sedang",
-    "question": "Jika diketahui persamaan kuadrat ax² + bx + c = 0, rumus nilai x adalah x = (−b ± √(b² − 4ac)) / 2a",
+    "question": "Perhatikan grafik kecepatan terhadap waktu berikut. Jarak yang ditempuh benda pada detik ke-4 adalah...",
     "richHtml": "",
-    "options": ["x = (−b ± √(b² − 4ac)) / 2a", "x = (−b ± √(b² + 4ac)) / 2a", "x = (b ± √(b² − 4ac)) / 2a", "x = (−b ± 4ac) / 2a", "x = −b / 2a"],
+    "options": ["10 m", "20 m", "30 m", "40 m", "50 m"],
     "correctAnswer": "A",
     "points": 50,
     "pageNumber": 1,
+    "hasImage": true,
     "questionBox": [80, 50, 480, 950],
     "diagramBox": [140, 60, 340, 560],
     "optionBoxStrings": [],
@@ -210,9 +245,9 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         temperature: 0.1,
-        maxOutputTokens: 4096,
+        maxOutputTokens: 8192,
         systemInstruction:
-          "Anda mesin OCR & ekstraksi soal ujian Indonesia. Keluarkan JSON array valid secara ringkas. Jangan pernah menebak kunci jawaban.",
+          "Anda mesin OCR & ekstraksi soal ujian Indonesia. Keluarkan JSON array valid secara lengkap termasuk koordinat diagramBox akurat untuk setiap soal yang memiliki gambar. Jangan pernah menebak kunci jawaban.",
         responseMimeType: "application/json",
       },
     });
@@ -220,7 +255,7 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
 
     const parsed = safeParseJson(response.text || "[]", []);
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      // Ultimate fallback for unreadable scanned PDF: crop entire page as 1 reviewable question so teacher is never blocked!
+      // Ultimate fallback for unreadable scanned PDF/image: crop entire page as 1 reviewable question so teacher is never blocked!
       if (pageFiles.length > 0) {
         const firstPageBuf = await fs.promises.readFile(pageFiles[0]);
         const fallbackImg = `data:image/png;base64,${firstPageBuf.toString("base64")}`;
@@ -254,37 +289,36 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
           croppedRegionsCount: 1,
         };
       }
-        return {
-          questions: [
-            {
-              id: `q-pdf-fallback-${Date.now()}-1`,
-              number: 1,
-              type: "multiple_choice",
-              question: "Soal dari Dokumen PDF (Silakan Edit Teks Soal)",
-              options: ["Opsi A", "Opsi B", "Opsi C", "Opsi D", "Opsi E"],
-              correctAnswer: "",
-              explanation: "",
-              points: 100,
-              subject,
-              topic: subject,
-              grade,
-              cognitiveLevel: "C3 (Menerapkan)",
-              difficulty: "Sedang",
-              approvedByTeacher: false,
-              needsReview: true,
-              reviewReasons: ["Perlu diperiksa: struktur PDF tidak terdeteksi otomatis, silakan lengkapi"],
-              sourceOrder: 1,
-              sourceFormat,
-            },
-          ],
-          sourceFormat,
-          pageCount,
-          modelUsed,
-          croppedRegionsCount: 0,
-        };
+      return {
+        questions: [
+          {
+            id: `q-pdf-fallback-${Date.now()}-1`,
+            number: 1,
+            type: "multiple_choice",
+            question: "Soal dari Dokumen PDF (Silakan Edit Teks Soal)",
+            options: ["Opsi A", "Opsi B", "Opsi C", "Opsi D", "Opsi E"],
+            correctAnswer: "",
+            explanation: "",
+            points: 100,
+            subject,
+            topic: subject,
+            grade,
+            cognitiveLevel: "C3 (Menerapkan)",
+            difficulty: "Sedang",
+            approvedByTeacher: false,
+            needsReview: true,
+            reviewReasons: ["Perlu diperiksa: struktur PDF tidak terdeteksi otomatis, silakan lengkapi"],
+            sourceOrder: 1,
+            sourceFormat,
+          },
+        ],
+        sourceFormat,
+        pageCount,
+        modelUsed,
+        croppedRegionsCount: 0,
+      };
     }
 
-    const validTypes = new Set(["multiple_choice", "essay", "true_false", "fill_blank", "matching"]);
     const validDifficulty = new Set(["Mudah", "Sedang", "Sulit"]);
     const validCognitive = new Set([
       "C1 (Mengingat)",
@@ -349,8 +383,26 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
       let optionImages: (string | null)[] | undefined;
 
       if (pagePng && isValidBox(item.diagramBox)) {
-        imageUrl = await cropNormalizedRegion(pagePng, item.diagramBox, 10);
+        imageUrl = await cropNormalizedRegion(pagePng, item.diagramBox, 16);
         if (imageUrl) croppedRegionsCount += 1;
+      }
+
+      // Fallback: if question mentions or flags an image/diagram/chart and diagramBox was missing, crop the questionBox!
+      const textImpliesImage =
+        Boolean(item.hasImage) ||
+        /(?:perhatikan\s+gambar|lihat\s+gambar|gambar\s+(?:di\s+)?(?:bawah|atas|berikut|samping)|diagram\s+(?:di\s+)?(?:bawah|atas|berikut)|grafik\s+(?:di\s+)?(?:bawah|atas|berikut)|berdasarkan\s+(?:gambar|grafik|diagram))/i.test(
+          String(item.question || "")
+        );
+
+      if (!imageUrl && textImpliesImage && pagePng) {
+        const fallbackBox: [number, number, number, number] = isValidBox(item.questionBox)
+          ? item.questionBox
+          : [50, 40, 950, 960];
+        imageUrl = await cropNormalizedRegion(pagePng, fallbackBox, 16);
+        if (imageUrl) {
+          croppedRegionsCount += 1;
+          croppedAreaImageUrl = imageUrl;
+        }
       }
 
       const rawOptBoxes = Array.isArray(item.optionBoxStrings)
@@ -371,7 +423,7 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
         for (let oIdx = 0; oIdx < cleanedOptions.length; oIdx++) {
           const oBox = rawOptBoxes[oIdx];
           if (isValidBox(oBox)) {
-            const croppedOpt = await cropNormalizedRegion(pagePng, oBox, 8);
+            const croppedOpt = await cropNormalizedRegion(pagePng, oBox, 10);
             if (croppedOpt) croppedRegionsCount += 1;
             croppedOptImgs.push(croppedOpt || null);
           } else {
@@ -384,7 +436,7 @@ FORMAT OUTPUT JSON ARRAY SAJA (tanpa teks tambahan):
       }
 
       const ocrFailed = Boolean(item.ocrFailed) || (!String(item.question || "").trim() && Boolean(pagePng));
-      if (ocrFailed && pagePng) {
+      if (ocrFailed && pagePng && !croppedAreaImageUrl) {
         const cropBox: [number, number, number, number] = isValidBox(item.questionBox)
           ? item.questionBox
           : [50, 40, 950, 960];

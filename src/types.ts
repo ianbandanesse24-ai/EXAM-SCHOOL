@@ -3,7 +3,7 @@ export type UserRole = 'developer' | 'school_admin' | 'teacher' | 'student';
 export interface User {
   id: string;
   name: string;
-  email: string;
+  email?: string;
   role: UserRole;
   avatar: string;
   className?: string; // For students e.g. "XII MIPA 1"
@@ -12,7 +12,7 @@ export interface User {
   phone?: string;
   status?: 'active' | 'inactive';
   nip?: string; // For developer, school admin, teacher
-  nisn?: string; // For students
+  nisn?: string; // For students (NISN / NIS)
   subject?: string; // For subject teachers (Guru Mapel)
   password?: string;
   deviceRegistered?: string; // Device binding identifier

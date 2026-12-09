@@ -1185,21 +1185,28 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
         });
       }
 
+      const bodyMime = !isBinaryUpload ? String(body.mimeType || "").toLowerCase() : "";
       const ext = path.extname(fileName).toLowerCase();
-      const isPdf = ext === ".pdf" || mimeFromUri === "application/pdf" || isPdfBuffer(fileBuffer);
+      const isImage =
+        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(ext) ||
+        mimeFromUri.startsWith("image/") ||
+        bodyMime.startsWith("image/");
+      const isPdf = !isImage && (ext === ".pdf" || mimeFromUri === "application/pdf" || isPdfBuffer(fileBuffer));
       const isDocx =
-        ext === ".docx" ||
-        mimeFromUri === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-        isZipBuffer(fileBuffer);
+        !isImage &&
+        (ext === ".docx" ||
+          mimeFromUri === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+          isZipBuffer(fileBuffer));
       const isDoc =
-        ext === ".doc" ||
-        mimeFromUri === "application/msword" ||
-        (!isPdf && !isDocx && isLegacyDocBuffer(fileBuffer));
+        !isImage &&
+        (ext === ".doc" ||
+          mimeFromUri === "application/msword" ||
+          (!isPdf && !isDocx && isLegacyDocBuffer(fileBuffer)));
 
-      if (!isPdf && !isDocx && !isDoc) {
+      if (!isPdf && !isDocx && !isDoc && !isImage) {
         return res.status(400).json({
           success: false,
-          error: `Tipe file "${ext || mimeFromUri || "tidak dikenal"}" tidak didukung. Hanya file Word (.docx, .doc) dan PDF (.pdf) yang diperbolehkan.`,
+          error: `Tipe file "${ext || mimeFromUri || "tidak dikenal"}" tidak didukung. Unggah file Word (.docx, .doc), PDF (.pdf), atau Gambar soal (.png, .jpg, .webp).`,
         });
       }
 
@@ -1233,8 +1240,8 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
         });
       }
 
-      // 2. PDF (text-based or scanned image-based) via pdftotext + pdftoppm + Gemini Vision + sharp crop fallback
-      if (!isPdfBuffer(fileBuffer)) {
+      // 2. PDF or Image Scan (foto/screenshot) via pre-rendered canvas pages + Gemini Vision + sharp crop
+      if (!isImage && !isPdfBuffer(fileBuffer)) {
         return res.status(400).json({
           success: false,
           error: "File PDF kosong, rusak, atau tidak memiliki header %PDF- yang valid.",
@@ -1244,18 +1251,28 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
       if (!process.env.GEMINI_API_KEY) {
         return res.status(400).json({
           success: false,
-          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga OCR/pembacaan PDF tidak dapat dijalankan.",
+          error: "GEMINI_API_KEY belum dikonfigurasi pada Secrets server sehingga OCR/pembacaan file soal tidak dapat dijalankan.",
         });
       }
+
+      const preRenderedPageImages = !isBinaryUpload && Array.isArray(body.pageImages)
+        ? body.pageImages.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const clientExtractedText = !isBinaryUpload && typeof body.extractedText === "string"
+        ? body.extractedText
+        : "";
 
       const ai = getGeminiClient();
       const pdfRes = await parsePdfQuestionsMultimodal({
         ai,
         pdfBuffer: fileBuffer,
         pdfBase64Clean: cleanBase64,
-        fileName: fileName || "soal-ujian.pdf",
+        fileName: fileName || (isImage ? "soal-gambar.png" : "soal-ujian.pdf"),
         subject,
         grade,
+        preRenderedPageImages,
+        clientExtractedText,
+        isImageFile: isImage,
         generateContentWithModelFallback: ({ ai: client, contents, config }) =>
           generateContentWithModelFallback({ ai: client, contents, config }),
         safeParseJson,
@@ -1267,6 +1284,7 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
         pageCount: pdfRes.pageCount,
         modelUsed: pdfRes.modelUsed,
         croppedRegionsCount: pdfRes.croppedRegionsCount,
+        extractedImagesCount: pdfRes.croppedRegionsCount,
         questions: pdfRes.questions,
       });
     } catch (error: any) {
@@ -1364,18 +1382,25 @@ Untuk soal yang cocok disertai grafik/kurva/diagram kuantitatif (misalnya grafik
       const resolvedMime = (mimeType || mimeFromUri || "").toLowerCase();
       const cleanedTargetClass = role !== 'teacher' && typeof targetClassName === 'string' ? targetClassName.trim() : '';
 
-      const prompt = `Ekstrak daftar akun ${role === 'teacher' ? 'Guru' : 'Siswa'} dari dokumen "${fileName || "data-pengguna"}" secara teliti.
-Untuk setiap orang, ekstrak:
-- name (string, nama lengkap)
-- email (string, email valid atau buatkan email sekolah jika tidak ada)
-- nip (string, untuk guru, kosongkan jika siswa)
-- nisn (string, untuk siswa, kosongkan jika guru)
-- subject (string, mata pelajaran yang diampu jika guru, kosongkan jika siswa)
-- className (string, ${cleanedTargetClass ? `WAJIB isi "${cleanedTargetClass}" untuk semua siswa` : 'untuk siswa misal "XII MIPA 1", kosongkan jika guru'})
+      const prompt = role === 'teacher'
+        ? `Ekstrak daftar akun Guru dari dokumen "${fileName || "data-guru"}" secara teliti.
+Untuk setiap guru, ekstrak:
+- name (string, nama lengkap guru beserta gelar jika ada)
+- nip (string, NIP / Nomor Induk Pegawai guru)
+- subject (string, mata pelajaran yang diampu guru, misal "Matematika", "Fisika", "Bahasa Indonesia". Jika ada beberapa tulis dipisah koma. Jika tidak tertulis, isi "Mata Pelajaran Umum")
 - phone (string, opsional)
-- password (string, default "guru123" untuk guru atau "siswa123" untuk siswa jika tidak tertulis).
+- password (string, default "guru123" jika tidak tertulis).
 
-Keluarkan hasil sebagai JSON array objek.`;
+Jangan membuat atau mengisi email. Keluarkan hasil sebagai JSON array objek.`
+        : `Ekstrak daftar akun Siswa dari dokumen "${fileName || "data-siswa"}" secara teliti.
+Untuk setiap siswa, ekstrak:
+- name (string, nama lengkap siswa)
+- nisn (string, NISN atau NIS siswa)
+- className (string, ${cleanedTargetClass ? `WAJIB isi "${cleanedTargetClass}" untuk semua siswa` : 'misal "XII MIPA 1"'})
+- phone (string, opsional)
+- password (string, default "siswa123" jika tidak tertulis).
+
+Jangan membuat atau mengisi email. Keluarkan hasil sebagai JSON array objek.`;
 
       let geminiContents: any;
 
@@ -1498,7 +1523,10 @@ Keluarkan hasil sebagai JSON array objek.`;
         ai,
         contents: geminiContents,
         config: {
-          systemInstruction: "Anda adalah sistem ekstraksi data roster sekolah Indonesia. Ekstrak nama, email, nip/nisn, dan kelas ke dalam JSON array.",
+          systemInstruction:
+            role === 'teacher'
+              ? "Anda adalah sistem ekstraksi data guru sekolah Indonesia. Ekstrak nama lengkap, NIP, dan mata pelajaran yang diampu ke dalam JSON array tanpa email."
+              : "Anda adalah sistem ekstraksi data siswa sekolah Indonesia. Ekstrak nama lengkap, NISN/NIS, dan kelas ke dalam JSON array tanpa email.",
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.ARRAY,
@@ -1506,7 +1534,6 @@ Keluarkan hasil sebagai JSON array objek.`;
               type: Type.OBJECT,
               properties: {
                 name: { type: Type.STRING },
-                email: { type: Type.STRING },
                 nip: { type: Type.STRING },
                 nisn: { type: Type.STRING },
                 subject: { type: Type.STRING },
@@ -1533,11 +1560,11 @@ Keluarkan hasil sebagai JSON array objek.`;
       const normalizedUsers = parsed.map((item: any, idx: number) => ({
         id: `usr-imp-${Date.now()}-${idx + 1}`,
         name: String(item.name || "").trim(),
-        email: String(item.email || `${String(item.name || "user").toLowerCase().replace(/[^a-z0-9]/g, "")}@sekolah.sch.id`).trim(),
+        email: "",
         role: role || "student",
-        nip: role === 'teacher' ? String(item.nip || `NIP-${Date.now()}-${idx}`).trim() : undefined,
-        nisn: role === 'student' ? String(item.nisn || `NISN-${Date.now()}-${idx}`).trim() : undefined,
-        subject: role === 'teacher' && item.subject ? String(item.subject).trim() : undefined,
+        nip: role === 'teacher' ? (String(item.nip || "").trim() || `NIP-${Date.now()}-${idx}`) : undefined,
+        nisn: role === 'student' ? (String(item.nisn || "").trim() || `NISN-${Date.now()}-${idx}`) : undefined,
+        subject: role === 'teacher' ? (String(item.subject || "").trim() || "Mata Pelajaran Umum") : undefined,
         className:
           role === 'student'
             ? (cleanedTargetClass || String(item.className || "XII MIPA 1").trim())

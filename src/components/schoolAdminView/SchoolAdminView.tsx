@@ -100,7 +100,6 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
   // New User Form (Teacher from Guru & Siswa tab, Student from Daftar Kelas)
   const [newUserName, setNewUserName] = useState('');
-  const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserRole, setNewUserRole] = useState<'teacher' | 'student'>('teacher');
   const [newUserNipNisn, setNewUserNipNisn] = useState('');
   const [newUserClass, setNewUserClass] = useState('XII MIPA 1');
@@ -125,7 +124,6 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
   const openAddTeacherModal = () => {
     setNewUserRole('teacher');
     setNewUserName('');
-    setNewUserEmail('');
     setNewUserNipNisn('');
     setNewUserSubject('');
     setShowAddUserModal(true);
@@ -135,7 +133,6 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
     setNewUserRole('student');
     setNewUserClass(targetClassName);
     setNewUserName('');
-    setNewUserEmail('');
     setNewUserNipNisn('');
     setNewUserSubject('');
     setShowAddUserModal(true);
@@ -168,14 +165,54 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
   const handleCreateUser = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedName = newUserName.trim();
+    const trimmedId = newUserNipNisn.trim();
+    const trimmedSubject = newUserSubject.trim();
+
+    if (!trimmedName || !trimmedId) {
+      setNotification(
+        newUserRole === 'teacher'
+          ? 'Nama lengkap dan NIP guru wajib diisi.'
+          : 'Nama lengkap dan NISN / NIS siswa wajib diisi.'
+      );
+      setTimeout(() => setNotification(null), 3000);
+      return;
+    }
+
+    if (newUserRole === 'teacher' && !trimmedSubject) {
+      setNotification('Mata pelajaran yang diampu wajib diisi untuk akun guru.');
+      setTimeout(() => setNotification(null), 3000);
+      return;
+    }
+
+    const duplicateExists = schoolUsers.some((u) => {
+      if (newUserRole === 'teacher' && u.role === 'teacher') {
+        return (u.nip || '').trim().toLowerCase() === trimmedId.toLowerCase();
+      }
+      if (newUserRole === 'student' && u.role === 'student') {
+        return (u.nisn || '').trim().toLowerCase() === trimmedId.toLowerCase();
+      }
+      return false;
+    });
+
+    if (duplicateExists) {
+      setNotification(
+        newUserRole === 'teacher'
+          ? `NIP "${trimmedId}" sudah terdaftar pada guru lain di sekolah ini.`
+          : `NISN / NIS "${trimmedId}" sudah terdaftar pada siswa lain di sekolah ini.`
+      );
+      setTimeout(() => setNotification(null), 3500);
+      return;
+    }
+
     const created: User = {
       id: `usr-${Date.now()}`,
-      name: newUserName,
-      email: newUserEmail,
+      name: trimmedName,
+      email: '',
       role: newUserRole,
-      nip: newUserRole === 'teacher' ? newUserNipNisn : undefined,
-      nisn: newUserRole === 'student' ? newUserNipNisn : undefined,
-      subject: newUserRole === 'teacher' && newUserSubject.trim() ? newUserSubject.trim() : undefined,
+      nip: newUserRole === 'teacher' ? trimmedId : undefined,
+      nisn: newUserRole === 'student' ? trimmedId : undefined,
+      subject: newUserRole === 'teacher' ? trimmedSubject : undefined,
       className: newUserRole === 'student' ? newUserClass : undefined,
       school: currentUser.school,
       schoolId: currentUser.schoolId,
@@ -187,15 +224,14 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
     onAddUser(created);
     setShowAddUserModal(false);
     setNewUserName('');
-    setNewUserEmail('');
     setNewUserNipNisn('');
     setNewUserSubject('');
     setNotification(
       created.role === 'teacher'
-        ? `Akun guru ${created.name} berhasil ditambahkan.`
-        : `Siswa ${created.name} berhasil ditambahkan ke kelas ${created.className}.`
+        ? `Akun guru ${created.name} (NIP: ${created.nip} · Mapel: ${created.subject}) berhasil ditambahkan.`
+        : `Siswa ${created.name} (NISN/NIS: ${created.nisn}) berhasil ditambahkan ke kelas ${created.className}.`
     );
-    setTimeout(() => setNotification(null), 3000);
+    setTimeout(() => setNotification(null), 3500);
   };
 
   const handleResetDevice = (u: User) => {
@@ -626,8 +662,8 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari nama / email / kelas..."
-                  className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-48"
+                  placeholder="Cari nama / NIP / NISN / mapel..."
+                  className="pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs w-52"
                 />
               </div>
               <button
@@ -652,9 +688,9 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 dark:bg-[#152733] border-b border-slate-200 dark:border-slate-700 text-slate-500 font-bold uppercase tracking-wider">
                   <tr>
-                    <th className="p-3.5">Nama & Email</th>
+                    <th className="p-3.5">Nama &amp; Identitas</th>
                     <th className="p-3.5">Peran</th>
-                    <th className="p-3.5">Kelas / Mapel / NIP</th>
+                    <th className="p-3.5">Mata Pelajaran / Kelas</th>
                     <th className="p-3.5">Status Perangkat</th>
                     <th className="p-3.5 text-right">Aksi Admin</th>
                   </tr>
@@ -668,7 +704,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                       if (!q) return true;
                       return (
                         u.name.toLowerCase().includes(q) ||
-                        u.email.toLowerCase().includes(q) ||
+                        (u.email || '').toLowerCase().includes(q) ||
                         (u.className || '').toLowerCase().includes(q) ||
                         (u.subject || '').toLowerCase().includes(q) ||
                         (u.nip || '').toLowerCase().includes(q) ||
@@ -681,7 +717,13 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                           <img src={u.avatar} alt={u.name} className="w-9 h-9 rounded-full object-cover border border-slate-200" />
                           <div>
                             <p className="font-bold text-slate-900 dark:text-white">{u.name}</p>
-                            <p className="text-[11px] text-slate-400">{u.email}</p>
+                            <p className="text-[11px] text-slate-400 font-mono">
+                              {u.role === 'teacher'
+                                ? `NIP: ${u.nip || '-'}`
+                                : u.role === 'student'
+                                ? `NISN/NIS: ${u.nisn || '-'}`
+                                : u.email || (u.nip ? `NIP: ${u.nip}` : '-')}
+                            </p>
                           </div>
                         </td>
                         <td className="p-3.5">
@@ -692,9 +734,15 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                           </span>
                         </td>
                         <td className="p-3.5 text-slate-600 dark:text-slate-300">
-                          {u.role === 'teacher'
-                            ? [u.subject, u.nip].filter(Boolean).join(' · ') || '-'
-                            : u.className || u.nisn || '-'}
+                          {u.role === 'teacher' ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 font-semibold text-[11px]">
+                              {u.subject || 'Mapel belum diatur'}
+                            </span>
+                          ) : u.role === 'student' ? (
+                            u.className || '-'
+                          ) : (
+                            u.nip ? `NIP: ${u.nip}` : '-'
+                          )}
                         </td>
                         <td className="p-3.5">
                           {u.deviceRegistered ? (
@@ -997,8 +1045,8 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
 
             <div className="px-3 py-2 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
               {newUserRole === 'teacher'
-                ? 'Peran Akun: Guru Mapel (Password default: guru123)'
-                : `Kelas Tujuan: ${newUserClass} · Peran: Siswa (Password default: siswa123)`}
+                ? 'Login Guru menggunakan NIP (tanpa email) · Password default: guru123'
+                : `Kelas Tujuan: ${newUserClass} · Login Siswa menggunakan NISN/NIS (tanpa email)`}
             </div>
 
             <form onSubmit={handleCreateUser} className="space-y-3 text-xs">
@@ -1014,37 +1062,48 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold mb-1">Email</label>
-                <input
-                  type="email"
-                  required
-                  value={newUserEmail}
-                  onChange={(e) => setNewUserEmail(e.target.value)}
-                  placeholder={newUserRole === 'teacher' ? 'cth: nur@sekolah.sch.id' : 'cth: ahmad.fauzi@siswa.sch.id'}
-                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
-                />
-              </div>
-              <div>
-                <label className="block font-semibold mb-1">{newUserRole === 'teacher' ? 'NIP' : 'NISN'}</label>
+                <label className="block font-semibold mb-1">
+                  {newUserRole === 'teacher' ? 'NIP (Nomor Induk Pegawai)' : 'NISN / NIS'}
+                </label>
                 <input
                   type="text"
                   required
                   value={newUserNipNisn}
                   onChange={(e) => setNewUserNipNisn(e.target.value)}
                   placeholder={newUserRole === 'teacher' ? 'cth: 198204152010012004' : 'cth: 0074512890'}
-                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
+                  className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2 font-mono"
                 />
               </div>
               {newUserRole === 'teacher' && (
                 <div>
-                  <label className="block font-semibold mb-1">Mata Pelajaran Diampu (Guru Mapel)</label>
+                  <label className="block font-semibold mb-1">Mata Pelajaran Diampu</label>
                   <input
                     type="text"
+                    required
+                    list="school-subject-suggestions"
                     value={newUserSubject}
                     onChange={(e) => setNewUserSubject(e.target.value)}
                     placeholder="cth: Matematika Peminatan"
                     className="w-full bg-slate-50 dark:bg-[#152733] border rounded-lg p-2"
                   />
+                  <datalist id="school-subject-suggestions">
+                    <option value="Matematika" />
+                    <option value="Matematika Peminatan" />
+                    <option value="Bahasa Indonesia" />
+                    <option value="Bahasa Inggris" />
+                    <option value="Fisika" />
+                    <option value="Kimia" />
+                    <option value="Biologi" />
+                    <option value="Sejarah" />
+                    <option value="Ekonomi" />
+                    <option value="Geografi" />
+                    <option value="Sosiologi" />
+                    <option value="Informatika" />
+                    <option value="Pendidikan Agama Islam" />
+                    <option value="PPKn" />
+                    <option value="Seni Budaya" />
+                    <option value="PJOK" />
+                  </datalist>
                 </div>
               )}
               <div className="flex justify-end gap-2 pt-2">
@@ -1070,7 +1129,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
           if (!q) return true;
           return (
             u.name.toLowerCase().includes(q) ||
-            u.email.toLowerCase().includes(q) ||
+            (u.email || '').toLowerCase().includes(q) ||
             (u.nisn || '').toLowerCase().includes(q)
           );
         });
@@ -1119,7 +1178,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                     type="text"
                     value={classRosterSearch}
                     onChange={(e) => setClassRosterSearch(e.target.value)}
-                    placeholder="Cari nama / NISN / email siswa..."
+                    placeholder="Cari nama atau NISN / NIS siswa..."
                     className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-[#1A2E3B] border border-slate-200 dark:border-slate-700 rounded-xl text-xs"
                   />
                 </div>
@@ -1144,7 +1203,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                     <thead className="bg-slate-50 dark:bg-[#152733] border-b border-slate-200 dark:border-slate-700 text-slate-500 font-bold uppercase tracking-wider sticky top-0">
                       <tr>
                         <th className="p-3">Siswa</th>
-                        <th className="p-3">NISN</th>
+                        <th className="p-3">NISN / NIS</th>
                         <th className="p-3">Perangkat</th>
                         <th className="p-3 text-right">Aksi</th>
                       </tr>
@@ -1154,7 +1213,7 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                         <tr key={stu.id} className="hover:bg-slate-50/50 dark:hover:bg-[#162731]">
                           <td className="p-3">
                             <p className="font-bold text-slate-900 dark:text-white">{stu.name}</p>
-                            <p className="text-[11px] text-slate-400">{stu.email}</p>
+                            <p className="text-[11px] text-slate-400">Kelas {stu.className || selectedClassRoster.name}</p>
                           </td>
                           <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{stu.nisn || '-'}</td>
                           <td className="p-3">
@@ -1233,8 +1292,8 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 </p>
                 <p className="text-[11px] text-teal-700 dark:text-teal-300">
                   {importRole === 'teacher'
-                    ? 'AI akan mengekstrak Nama, NIP, Mata Pelajaran, dan Email lalu mendaftarkannya sebagai Guru.'
-                    : `Seluruh siswa yang diunggah dari file akan langsung terdaftar ke kelas "${importTargetClass}".`}
+                    ? 'AI akan mengekstrak Nama, NIP, dan Mata Pelajaran (tanpa email) lalu mendaftarkannya sebagai akun Guru.'
+                    : `AI akan mengekstrak Nama dan NISN / NIS (tanpa email), lalu seluruh siswa langsung terdaftar ke kelas "${importTargetClass}".`}
                 </p>
               </div>
 
@@ -1283,7 +1342,12 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                         }
                         const importedUsers: User[] = (data.users || []).map((u: User) => ({
                           ...u,
+                          email: '',
                           role: importRole,
+                          subject:
+                            importRole === 'teacher'
+                              ? (u.subject && u.subject.trim() ? u.subject.trim() : 'Mata Pelajaran Umum')
+                              : undefined,
                           className:
                             importRole === 'student'
                               ? resolvedTargetClass || u.className || 'XII MIPA 1'
@@ -1327,8 +1391,8 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
                 </p>
                 <p className="text-[11px] text-slate-400">
                   {importRole === 'student'
-                    ? `AI akan mengekstrak nama, NISN, dan email lalu menempatkan siswa ke kelas ${importTargetClass}.`
-                    : 'AI akan otomatis membaca nama, NIP, mata pelajaran, dan email guru.'}
+                    ? `AI akan otomatis membaca Nama dan NISN / NIS siswa lalu menempatkannya ke kelas ${importTargetClass} (tanpa email).`
+                    : 'AI akan otomatis membaca Nama, NIP, dan Mata Pelajaran yang diampu guru (tanpa email).'}
                 </p>
               </div>
             </div>

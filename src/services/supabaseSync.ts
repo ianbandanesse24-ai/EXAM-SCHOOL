@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   school_id TEXT REFERENCES tenants(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
-  email TEXT NOT NULL,
+  email TEXT DEFAULT '',
   role TEXT NOT NULL CHECK (role IN ('developer', 'school_admin', 'teacher', 'student')),
   nip TEXT,
   nisn TEXT,
@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS school_settings (
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS subject TEXT;
+ALTER TABLE users ALTER COLUMN email DROP NOT NULL;
 ALTER TABLE exams ADD COLUMN IF NOT EXISTS allow_teacher_monitoring BOOLEAN DEFAULT FALSE;
 ALTER TABLE questions ALTER COLUMN points TYPE NUMERIC(6,2);
 ALTER TABLE questions ADD COLUMN IF NOT EXISTS rich_html TEXT;
@@ -406,7 +407,7 @@ const userToRow = (u: User) => ({
   id: u.id,
   school_id: u.schoolId || null,
   name: u.name,
-  email: u.email,
+  email: u.email || '',
   role: u.role,
   nip: u.nip || null,
   nisn: u.nisn || null,
@@ -424,7 +425,7 @@ const rowToUser = (r: any): User => ({
   id: r.id,
   schoolId: r.school_id || undefined,
   name: r.name,
-  email: r.email,
+  email: r.email || '',
   role: r.role,
   nip: r.nip || undefined,
   nisn: r.nisn || undefined,

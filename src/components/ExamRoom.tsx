@@ -684,7 +684,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             </div>
 
             {/* Standalone Extracted Diagram / Photo / Graph with Click-to-Zoom Lightbox */}
-            {currentQ.imageUrl && (
+            {currentQ.imageUrl && !(currentQ.richHtml && currentQ.richHtml.includes(currentQ.imageUrl)) && (
               <div className="p-3 bg-[#182C37] border border-slate-700 rounded-2xl inline-block max-w-full">
                 <ZoomableQuestionImage
                   src={currentQ.imageUrl}
