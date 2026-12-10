@@ -50,6 +50,7 @@ interface TeacherViewProps {
   currentUser: User;
   questions: Question[];
   onAddQuestion: (q: Question) => void;
+  onAddQuestionsBulk?: (qs: Question[]) => void;
   onUpdateQuestion: (q: Question) => void;
   onDeleteQuestion: (id: string) => void;
   exams: Exam[];
@@ -205,6 +206,7 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
   currentUser,
   questions,
   onAddQuestion,
+  onAddQuestionsBulk,
   onUpdateQuestion,
   onDeleteQuestion,
   exams,
@@ -354,6 +356,198 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       setExamTitle(`Ujian Akhir Semester: ${subj}`);
     }
   }, [currentUser.id, currentUser.subject]);
+
+  // Automatic Teacher Drafts Persistence (pdfDrafts, AI drafts, manual form) -> localStorage + server disk
+  const teacherDraftKey = `examguard_teacher_drafts_v1_${currentUser.id}`;
+  const draftHydratedRef = useRef(false);
+  const draftUserInteractedRef = useRef(false);
+
+  const buildTeacherDraftPayload = () => ({
+    pdfDrafts,
+    unapprovedAiQuestions,
+    uploadSourceMeta,
+    manualDraft: {
+      mSubject,
+      mTopic,
+      mGrade,
+      mCognitive,
+      mDifficulty,
+      mType,
+      mPoints,
+      mQuestionText,
+      mOptions,
+      mCorrectAnswer,
+      mExplanation,
+      mImageUrl,
+      mImageCaption,
+    },
+    updatedAt: new Date().toISOString(),
+  });
+
+  const applyTeacherDraftData = (draftData: any) => {
+    if (!draftData || typeof draftData !== 'object') return;
+    if (Array.isArray(draftData.pdfDrafts) && draftData.pdfDrafts.length > 0) {
+      setPdfDrafts(draftData.pdfDrafts);
+    }
+    if (Array.isArray(draftData.unapprovedAiQuestions) && draftData.unapprovedAiQuestions.length > 0) {
+      setUnapprovedAiQuestions(draftData.unapprovedAiQuestions);
+    }
+    if (draftData.uploadSourceMeta && typeof draftData.uploadSourceMeta === 'object') {
+      setUploadSourceMeta(draftData.uploadSourceMeta);
+    }
+    const md = draftData.manualDraft;
+    if (md && typeof md === 'object') {
+      if (md.mSubject) setMSubject(md.mSubject);
+      if (md.mTopic) setMTopic(md.mTopic);
+      if (md.mGrade) setMGrade(md.mGrade);
+      if (md.mCognitive) setMCognitive(md.mCognitive);
+      if (md.mDifficulty) setMDifficulty(md.mDifficulty);
+      if (md.mType) setMType(md.mType);
+      if (Number.isFinite(Number(md.mPoints))) setMPoints(Number(md.mPoints));
+      if (typeof md.mQuestionText === 'string' && md.mQuestionText) setMQuestionText(md.mQuestionText);
+      if (Array.isArray(md.mOptions) && md.mOptions.length > 0) setMOptions(md.mOptions);
+      if (typeof md.mCorrectAnswer === 'string' && md.mCorrectAnswer) setMCorrectAnswer(md.mCorrectAnswer);
+      if (typeof md.mExplanation === 'string' && md.mExplanation) setMExplanation(md.mExplanation);
+      if (typeof md.mImageUrl === 'string' && md.mImageUrl) setMImageUrl(md.mImageUrl);
+      if (typeof md.mImageCaption === 'string' && md.mImageCaption) setMImageCaption(md.mImageCaption);
+    }
+  };
+
+  React.useEffect(() => {
+    let cancelled = false;
+    draftHydratedRef.current = false;
+    draftUserInteractedRef.current = false;
+
+    let localUpdatedAt = '';
+    try {
+      const raw = localStorage.getItem(teacherDraftKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        localUpdatedAt = String(parsed?.updatedAt || '');
+        applyTeacherDraftData(parsed);
+      }
+    } catch {
+      // ignore invalid storage payload
+    }
+
+    fetch(`/api/teacher/drafts/${encodeURIComponent(currentUser.id)}`)
+      .then((r) => (r.ok ? safeParseResponseJson(r) : null))
+      .then((data) => {
+        if (cancelled) return;
+        const serverDraft = data?.draft;
+        const serverUpdatedAt = String(serverDraft?.updatedAt || '');
+        if (
+          serverDraft &&
+          !draftUserInteractedRef.current &&
+          (!localUpdatedAt || (serverUpdatedAt && serverUpdatedAt >= localUpdatedAt))
+        ) {
+          applyTeacherDraftData(serverDraft);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          draftHydratedRef.current = true;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser.id, teacherDraftKey]);
+
+  const latestTeacherDraftRef = useRef<any>(null);
+  React.useEffect(() => {
+    if (!draftHydratedRef.current) return;
+    draftUserInteractedRef.current = true;
+    const payload = buildTeacherDraftPayload();
+    latestTeacherDraftRef.current = payload;
+    try {
+      localStorage.setItem(teacherDraftKey, JSON.stringify(payload));
+    } catch {
+      // ignore localStorage quota errors; full draft persists on server disk
+    }
+    const timer = setTimeout(() => {
+      fetch(`/api/teacher/drafts/${encodeURIComponent(currentUser.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [
+    currentUser.id,
+    teacherDraftKey,
+    pdfDrafts,
+    unapprovedAiQuestions,
+    uploadSourceMeta,
+    mSubject,
+    mTopic,
+    mGrade,
+    mCognitive,
+    mDifficulty,
+    mType,
+    mPoints,
+    mQuestionText,
+    mOptions,
+    mCorrectAnswer,
+    mExplanation,
+    mImageUrl,
+    mImageCaption,
+  ]);
+
+  React.useEffect(() => {
+    const flushDraft = () => {
+      if (!draftHydratedRef.current || !latestTeacherDraftRef.current) return;
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          navigator.sendBeacon(
+            `/api/teacher/drafts/${encodeURIComponent(currentUser.id)}`,
+            new Blob([JSON.stringify(latestTeacherDraftRef.current)], { type: 'application/json' })
+          );
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener('beforeunload', flushDraft);
+    window.addEventListener('pagehide', flushDraft);
+    return () => {
+      window.removeEventListener('beforeunload', flushDraft);
+      window.removeEventListener('pagehide', flushDraft);
+    };
+  }, [currentUser.id]);
+
+  // Automatic live autosave inside Bank Soal Edit Modal
+  const lastAutosavedEditJsonRef = useRef<string>('');
+  const editingQuestionIdRef = useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!editingQuestion) {
+      editingQuestionIdRef.current = null;
+      lastAutosavedEditJsonRef.current = '';
+      return;
+    }
+    if (editingQuestionIdRef.current !== editingQuestion.id) {
+      editingQuestionIdRef.current = editingQuestion.id;
+      lastAutosavedEditJsonRef.current = JSON.stringify(editingQuestion);
+      return;
+    }
+    const serialized = JSON.stringify(editingQuestion);
+    if (serialized === lastAutosavedEditJsonRef.current) return;
+    const timer = setTimeout(() => {
+      const cleanedRich =
+        editingQuestion.richHtml && /<table|<img/i.test(editingQuestion.richHtml)
+          ? editingQuestion.richHtml
+          : undefined;
+      lastAutosavedEditJsonRef.current = serialized;
+      onUpdateQuestion({
+        ...editingQuestion,
+        richHtml: cleanedRich,
+        points: Math.max(0, round2(Number(editingQuestion.points) || 0)),
+      });
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [editingQuestion, onUpdateQuestion]);
 
   // Create Exam Form
   const [showCreateExamModal, setShowCreateExamModal] = useState(false);
@@ -681,17 +875,24 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
       return;
     }
 
-    pdfDrafts.forEach((draft) => {
+    const approvedQuestions: Question[] = pdfDrafts.map((draft) => {
       const { needsIllustration: _ni, illustrationHint: _ih, previewMode: _pm, ...cleanQuestion } = draft;
-      onAddQuestion({
+      return {
         ...cleanQuestion,
         points: round2(Number(cleanQuestion.points) || 0),
         needsReview: false,
         reviewReasons: [],
         approvedByTeacher: true
-      });
+      };
     });
-    const total = pdfDrafts.length;
+
+    if (onAddQuestionsBulk) {
+      onAddQuestionsBulk(approvedQuestions);
+    } else {
+      approvedQuestions.forEach((q) => onAddQuestion(q));
+    }
+
+    const total = approvedQuestions.length;
     setPdfDrafts([]);
     showToast('success', `${total} soal terverifikasi (total bobot 100.00) berhasil disimpan setelah persetujuan guru!`);
   };
@@ -2692,11 +2893,30 @@ export const TeacherView: React.FC<TeacherViewProps> = ({
         <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-[#1A2E3B] rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl border border-slate-200 dark:border-slate-700 space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700">
-              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                Edit Butir Soal, Bobot Poin, & Gambar
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Edit Butir Soal, Bobot Poin, &amp; Gambar
+                </h3>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  ✓ Tersimpan otomatis
+                </span>
+              </div>
               <button
-                onClick={() => setEditingQuestion(null)}
+                type="button"
+                onClick={() => {
+                  if (editingQuestion) {
+                    const cleanedRich =
+                      editingQuestion.richHtml && /<table|<img/i.test(editingQuestion.richHtml)
+                        ? editingQuestion.richHtml
+                        : undefined;
+                    onUpdateQuestion({
+                      ...editingQuestion,
+                      richHtml: cleanedRich,
+                      points: Math.max(0, round2(Number(editingQuestion.points) || 0)),
+                    });
+                  }
+                  setEditingQuestion(null);
+                }}
                 className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
               >
                 <X className="w-4 h-4" />

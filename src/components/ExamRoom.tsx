@@ -215,13 +215,35 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
     const handleBeforeUnload = () => {
       persistLocalAutosave();
+      if (!hasSubmittedRef.current && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          const payload = JSON.stringify({
+            studentId,
+            studentName,
+            studentClass,
+            answers: answersRef.current,
+            flagged: flaggedRef.current,
+            currentQuestionIndex: indexRef.current,
+            timeLeftSeconds: timeLeftRef.current,
+            violations: violationsRef.current,
+          });
+          navigator.sendBeacon(
+            `/api/student/exams/${encodeURIComponent(exam.id)}/autosave`,
+            new Blob([payload], { type: 'application/json' })
+          );
+        } catch {
+          // ignore beacon failures cleanly
+        }
+      }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
     return () => {
       clearInterval(interval);
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
     };
-  }, [persistLocalAutosave, syncAutosaveToServer]);
+  }, [persistLocalAutosave, syncAutosaveToServer, exam.id, studentId, studentName, studentClass]);
 
   // Grace period on initial mount to allow focus & fullscreen stabilization
   useEffect(() => {

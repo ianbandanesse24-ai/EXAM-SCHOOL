@@ -41,7 +41,7 @@ interface SchoolAdminViewProps {
   masterClasses: MasterClass[];
   onAddClass: (c: MasterClass) => void;
   settings: SystemSettings;
-  onUpdateSettings: (s: SystemSettings) => void;
+  onUpdateSettings: (s: SystemSettings, silent?: boolean) => void;
   attempts: ExamAttempt[];
   violations: ViolationLog[];
   activeTabKey?: string;
@@ -105,12 +105,29 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
   const [newUserClass, setNewUserClass] = useState('XII MIPA 1');
   const [newUserSubject, setNewUserSubject] = useState('');
 
-  // School Anti-Cheat policy settings (synced with persisted settings)
+  // School Anti-Cheat policy settings (synced & auto-saved automatically)
   const [policyForm, setPolicyForm] = useState<SystemSettings>(settings);
   const [adminSchedules, setAdminSchedules] = useState<Record<string, { durationMinutes: number; startTime: string }>>({});
+  const policyInitializedRef = React.useRef(false);
+  const lastSavedPolicyJsonRef = React.useRef(JSON.stringify(settings));
   React.useEffect(() => {
     setPolicyForm(settings);
+    lastSavedPolicyJsonRef.current = JSON.stringify(settings);
   }, [settings]);
+
+  React.useEffect(() => {
+    if (!policyInitializedRef.current) {
+      policyInitializedRef.current = true;
+      return;
+    }
+    const serialized = JSON.stringify(policyForm);
+    if (serialized === lastSavedPolicyJsonRef.current) return;
+    const timer = setTimeout(() => {
+      lastSavedPolicyJsonRef.current = serialized;
+      onUpdateSettings(policyForm, true);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [policyForm, onUpdateSettings]);
 
   // Tenant-scoped filtering so Admin Sekolah only sees their own school data
   const schoolId = currentUser.schoolId || tenant?.id;
@@ -910,12 +927,15 @@ export const SchoolAdminView: React.FC<SchoolAdminViewProps> = ({
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+              ✓ Setiap perubahan peraturan langsung tersimpan otomatis
+            </span>
             <button
               type="submit"
               className="px-5 py-2.5 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold cursor-pointer shadow-xs"
             >
-              Simpan Semua Peraturan Sekolah
+              Simpan &amp; Catat Log Peraturan
             </button>
           </div>
         </form>

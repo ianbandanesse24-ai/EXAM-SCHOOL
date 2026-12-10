@@ -2,6 +2,11 @@ import React, { useState } from 'react';
 import { Search, Bell, Sun, Moon, User, Check, X, Shield, BookOpen, GraduationCap } from 'lucide-react';
 import { User as UserType, UserRole, AppNotification } from '../types';
 
+export interface AutoSaveStatus {
+  state: 'saving' | 'saved' | 'error';
+  lastSavedAt?: string;
+}
+
 interface HeaderProps {
   currentUser: UserType;
   users?: UserType[];
@@ -14,6 +19,7 @@ interface HeaderProps {
   onMarkNotificationAsRead: (id: string) => void;
   onClearAllNotifications: () => void;
   onLogout?: () => void;
+  autoSaveStatus?: AutoSaveStatus;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -28,6 +34,7 @@ export const Header: React.FC<HeaderProps> = ({
   onMarkNotificationAsRead,
   onClearAllNotifications,
   onLogout,
+  autoSaveStatus,
 }) => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showRoleMenu, setShowRoleMenu] = useState(false);
@@ -59,8 +66,37 @@ export const Header: React.FC<HeaderProps> = ({
         </h1>
       </div>
 
-      {/* Right Controls: Search bar, Dark mode pill toggle, Notification Bell, Role Switcher */}
-      <div className="flex items-center gap-4">
+      {/* Right Controls: Auto-save status, Search bar, Dark mode toggle, Notification Bell, Role Switcher */}
+      <div className="flex items-center gap-3 sm:gap-4">
+        {autoSaveStatus && (
+          <div
+            title={
+              autoSaveStatus.lastSavedAt
+                ? `Seluruh perubahan tersimpan otomatis pada ${autoSaveStatus.lastSavedAt}`
+                : 'Seluruh perubahan disimpan otomatis ke penyimpanan lokal & server'
+            }
+            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+              autoSaveStatus.state === 'saving'
+                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                : autoSaveStatus.state === 'error'
+                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                : 'bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+            }`}
+          >
+            {autoSaveStatus.state === 'saving' ? (
+              <span className="w-2.5 h-2.5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <Check className="w-3 h-3" />
+            )}
+            <span>
+              {autoSaveStatus.state === 'saving'
+                ? 'Menyimpan...'
+                : autoSaveStatus.state === 'error'
+                ? 'Simpan Lokal'
+                : 'Tersimpan Otomatis'}
+            </span>
+          </div>
+        )}
         {/* Search bar matching photo: rounded pill with search icon on right */}
         <div className="relative flex items-center">
           <input

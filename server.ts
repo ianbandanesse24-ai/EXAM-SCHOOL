@@ -66,21 +66,32 @@ async function startServer() {
     await ensureDataDir();
     const existing = (await readPersistedDiskState()) || {};
 
-    const arrayKeys = [
+    const replaceAllowedKeys = [
       "tenants",
       "users",
       "masterClasses",
       "questions",
       "exams",
+      "remedials",
+    ];
+    const mergeOnlyKeys = [
       "attempts",
       "violations",
-      "remedials",
       "auditLogs",
     ];
 
+    const replaceCollections = Boolean(incoming.__replaceCollections);
     const merged: Record<string, any> = { ...existing };
 
-    for (const key of arrayKeys) {
+    for (const key of replaceAllowedKeys) {
+      if (Array.isArray(incoming[key])) {
+        merged[key] = replaceCollections
+          ? incoming[key]
+          : mergeByIdNonDestructive(existing[key] || [], incoming[key]);
+      }
+    }
+
+    for (const key of mergeOnlyKeys) {
       if (Array.isArray(incoming[key])) {
         merged[key] = mergeByIdNonDestructive(existing[key] || [], incoming[key]);
       }
@@ -92,6 +103,13 @@ async function startServer() {
 
     if (incoming.aiPolicy && typeof incoming.aiPolicy === "object") {
       merged.aiPolicy = { ...(existing.aiPolicy || {}), ...incoming.aiPolicy };
+    }
+
+    if (incoming.teacherDrafts && typeof incoming.teacherDrafts === "object") {
+      merged.teacherDrafts = {
+        ...(existing.teacherDrafts || {}),
+        ...incoming.teacherDrafts,
+      };
     }
 
     merged.updatedAt = new Date().toISOString();
@@ -1840,7 +1858,40 @@ Jangan membuat atau mengisi email. Keluarkan hasil sebagai JSON array objek.`;
     }
   });
 
-  // Persistent app state endpoints (non-destructive merge on disk)
+  // Persistent teacher draft storage (survives page reload even with large extracted images)
+  app.get("/api/teacher/drafts/:userId", async (req, res) => {
+    try {
+      const userId = String(req.params.userId || "").trim();
+      const saved = await readPersistedDiskState();
+      const draft = (userId && saved?.teacherDrafts?.[userId]) || null;
+      res.json({ success: true, draft });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || "Gagal memuat draf guru." });
+    }
+  });
+
+  app.post("/api/teacher/drafts/:userId", async (req, res) => {
+    try {
+      const userId = String(req.params.userId || "").trim();
+      if (!userId) {
+        return res.status(400).json({ success: false, error: "userId wajib diisi." });
+      }
+      const payload = req.body && typeof req.body === "object" ? req.body : {};
+      const saved = await writePersistedDiskState({
+        teacherDrafts: {
+          [userId]: {
+            ...payload,
+            updatedAt: payload.updatedAt || new Date().toISOString(),
+          },
+        },
+      });
+      res.json({ success: true, updatedAt: saved.updatedAt });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || "Gagal menyimpan draf guru." });
+    }
+  });
+
+  // Persistent app state endpoints (supports full authoritative sync + non-destructive merge on disk)
   app.get("/api/state", async (req, res) => {
     try {
       const saved = await readPersistedDiskState();

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Sidebar } from './components/Sidebar';
-import { Header } from './components/Header';
+import { Header, AutoSaveStatus } from './components/Header';
 import { DashboardOverview } from './components/DashboardOverview';
 import { DeveloperView } from './components/developerView/DeveloperView';
 import { SchoolAdminView } from './components/schoolAdminView/SchoolAdminView';
@@ -130,16 +130,41 @@ const stripExamAnswerKeys = (exam: Exam): Exam => ({
     : [],
 });
 
+const ACTIVE_AUTH_SESSION_KEY = 'examguard_active_auth_session_v1';
+const DARK_MODE_STORAGE_KEY = 'examguard_dark_mode_v1';
+
+interface SavedAuthSession {
+  userId: string;
+  isAuthenticated: boolean;
+  currentTab: string;
+}
+
+const loadSavedAuthSession = (): SavedAuthSession | null => {
+  try {
+    const raw = localStorage.getItem(ACTIVE_AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed as SavedAuthSession;
+  } catch {
+    // ignore
+  }
+  return null;
+};
+
+const saveAuthSession = (session: SavedAuthSession) => {
+  try {
+    localStorage.setItem(ACTIVE_AUTH_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore
+  }
+};
+
 export default function App() {
   const initialSlug = extractSchoolSlugFromLocation();
   const [activeSchoolSlug, setActiveSchoolSlug] = useState<string | null>(initialSlug);
   const [initialPersisted] = useState(() => loadPersistedAppState());
+  const [initialAuthSession] = useState(() => loadSavedAuthSession());
   const hasHydratedServerRef = React.useRef(false);
-
-  // If accessed via a dedicated school URL (/sekolah/:slug), land directly on that school's login page
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => !initialSlug);
-  const [currentUser, setCurrentUser] = useState<User>(MOCK_USERS[0]); 
-  const [currentTab, setCurrentTab] = useState<string>('dashboard');
 
   // Core Data States (hydrated synchronously from localStorage so saved schools & rules never vanish on reload)
   const [users, setUsers] = useState<User[]>(() =>
@@ -171,11 +196,37 @@ export default function App() {
     initialPersisted?.settings ? { ...MOCK_SYSTEM_SETTINGS, ...initialPersisted.settings } : MOCK_SYSTEM_SETTINGS
   );
   const [notifications, setNotifications] = useState<AppNotification[]>(MOCK_NOTIFICATIONS);
-  const [isDarkMode, setIsDarkMode] = useState<boolean>(false);
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(DARK_MODE_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [autoSaveStatus, setAutoSaveStatus] = useState<AutoSaveStatus>({ state: 'saved' });
 
-  // Questions Pool (with Bloom's taxonomy & subjects)
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
+    if (initialAuthSession && typeof initialAuthSession.isAuthenticated === 'boolean') {
+      return initialAuthSession.isAuthenticated;
+    }
+    return !initialSlug;
+  });
+  const [currentUser, setCurrentUser] = useState<User>(() => {
+    const baseUsers = ensureDeveloperUser(initialPersisted?.users?.length ? initialPersisted.users : MOCK_USERS);
+    if (initialAuthSession?.userId) {
+      const matched = baseUsers.find((u) => u.id === initialAuthSession.userId);
+      if (matched) return matched;
+    }
+    return baseUsers[0];
+  });
+  const [currentTab, setCurrentTab] = useState<string>(() => initialAuthSession?.currentTab || 'dashboard');
+
+  // Questions Pool (respect explicit empty state once initialized so deletions persist across reload)
   const [questions, setQuestions] = useState<Question[]>(() => {
+    if (initialPersisted?.questionsInitialized && Array.isArray(initialPersisted.questions)) {
+      return initialPersisted.questions;
+    }
     if (initialPersisted?.questions?.length) return initialPersisted.questions;
     const list: Question[] = [];
     MOCK_EXAMS.forEach((e) => {
@@ -289,20 +340,26 @@ export default function App() {
           const data = await safeParseResponseJson(res);
           if (!cancelled && data?.exists && data?.state) {
             const s = data.state;
-            if (Array.isArray(s.tenants) && s.tenants.length > 0) {
-              setTenants((prev) => mergeById(prev, s.tenants));
+            const localUpdated = String(initialPersisted?.updatedAt || '');
+            const serverUpdated = String(s.updatedAt || '');
+            const preferServer = !localUpdated || (serverUpdated && serverUpdated >= localUpdated);
+
+            if (Array.isArray(s.tenants) && (s.tenants.length > 0 || preferServer)) {
+              setTenants((prev) => (preferServer ? s.tenants : mergeById(prev, s.tenants)));
             }
-            if (Array.isArray(s.users) && s.users.length > 0) {
-              setUsers((prev) => ensureDeveloperUser(mergeById(prev, s.users)));
+            if (Array.isArray(s.users) && (s.users.length > 0 || preferServer)) {
+              setUsers((prev) =>
+                ensureDeveloperUser(preferServer ? s.users : mergeById(prev, s.users))
+              );
             }
-            if (Array.isArray(s.masterClasses) && s.masterClasses.length > 0) {
-              setMasterClasses((prev) => mergeById(prev, s.masterClasses));
+            if (Array.isArray(s.masterClasses) && (s.masterClasses.length > 0 || preferServer)) {
+              setMasterClasses((prev) => (preferServer ? s.masterClasses : mergeById(prev, s.masterClasses)));
             }
-            if (Array.isArray(s.questions) && s.questions.length > 0) {
-              setQuestions((prev) => mergeById(prev, s.questions));
+            if (Array.isArray(s.questions)) {
+              setQuestions((prev) => (preferServer ? s.questions : mergeById(prev, s.questions)));
             }
-            if (Array.isArray(s.exams) && s.exams.length > 0) {
-              setExams((prev) => mergeById(prev, s.exams));
+            if (Array.isArray(s.exams) && (s.exams.length > 0 || preferServer)) {
+              setExams((prev) => (preferServer ? s.exams : mergeById(prev, s.exams)));
             }
             if (Array.isArray(s.attempts) && s.attempts.length > 0) {
               setAttempts((prev) => mergeById(prev, s.attempts));
@@ -310,8 +367,8 @@ export default function App() {
             if (Array.isArray(s.violations) && s.violations.length > 0) {
               setViolations((prev) => mergeById(prev, s.violations));
             }
-            if (Array.isArray(s.remedials) && s.remedials.length > 0) {
-              setRemedials((prev) => mergeById(prev, s.remedials));
+            if (Array.isArray(s.remedials) && (s.remedials.length > 0 || preferServer)) {
+              setRemedials((prev) => (preferServer ? s.remedials : mergeById(prev, s.remedials)));
             }
             if (Array.isArray(s.auditLogs) && s.auditLogs.length > 0) {
               setAuditLogs((prev) => mergeById(prev, s.auditLogs));
@@ -325,6 +382,7 @@ export default function App() {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
+                __replaceCollections: true,
                 tenants,
                 users,
                 masterClasses,
@@ -404,9 +462,11 @@ export default function App() {
 
   // Automatically persist core app state to localStorage + server disk (/api/state) whenever it changes.
   // CRITICAL: When acting as student, NEVER overwrite server exams/questions with stripped objects!
+  const latestServerSyncPayloadRef = React.useRef<Record<string, any> | null>(null);
   useEffect(() => {
     if (currentUser.role !== 'student') {
       const fullPayload = {
+        __replaceCollections: true,
         tenants,
         users,
         masterClasses,
@@ -419,15 +479,27 @@ export default function App() {
         settings,
       };
       savePersistedAppState(fullPayload);
+      latestServerSyncPayloadRef.current = fullPayload;
 
       if (!hasHydratedServerRef.current) return;
+      setAutoSaveStatus((prev) => ({ ...prev, state: 'saving' }));
       const timer = setTimeout(() => {
         fetch('/api/state', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(fullPayload),
-        }).catch(() => {});
-      }, 350);
+        })
+          .then((r) => {
+            if (r.ok) {
+              setAutoSaveStatus({ state: 'saved', lastSavedAt: new Date().toLocaleTimeString() });
+            } else {
+              setAutoSaveStatus((prev) => ({ ...prev, state: 'error' }));
+            }
+          })
+          .catch(() => {
+            setAutoSaveStatus((prev) => ({ ...prev, state: 'error' }));
+          });
+      }, 300);
 
       return () => clearTimeout(timer);
     }
@@ -437,15 +509,54 @@ export default function App() {
       attempts,
       violations,
     };
+    latestServerSyncPayloadRef.current = studentSafePayload;
     const timer = setTimeout(() => {
       fetch('/api/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(studentSafePayload),
-      }).catch(() => {});
-    }, 500);
+      })
+        .then((r) => {
+          if (r.ok) {
+            setAutoSaveStatus({ state: 'saved', lastSavedAt: new Date().toLocaleTimeString() });
+          }
+        })
+        .catch(() => {});
+    }, 450);
     return () => clearTimeout(timer);
   }, [currentUser.role, tenants, users, masterClasses, questions, exams, attempts, violations, remedials, auditLogs, settings]);
+
+  // Flush any pending unsaved changes immediately when closing/reloading tab
+  useEffect(() => {
+    const flushPendingState = () => {
+      if (!hasHydratedServerRef.current || !latestServerSyncPayloadRef.current) return;
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          navigator.sendBeacon(
+            '/api/state',
+            new Blob([JSON.stringify(latestServerSyncPayloadRef.current)], { type: 'application/json' })
+          );
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingState);
+    window.addEventListener('pagehide', flushPendingState);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingState);
+      window.removeEventListener('pagehide', flushPendingState);
+    };
+  }, []);
+
+  // Automatically persist active auth session & tab across reloads
+  useEffect(() => {
+    saveAuthSession({
+      userId: currentUser.id,
+      isAuthenticated,
+      currentTab,
+    });
+  }, [currentUser.id, isAuthenticated, currentTab]);
 
   // Auto-connect & pull on app startup (prefer server Secrets if configured, else saved localStorage config)
   useEffect(() => {
@@ -621,8 +732,13 @@ export default function App() {
     }
   };
 
-  // Sync Dark mode with HTML document
+  // Sync Dark mode with HTML document & localStorage
   useEffect(() => {
+    try {
+      localStorage.setItem(DARK_MODE_STORAGE_KEY, String(isDarkMode));
+    } catch {
+      // ignore
+    }
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
     } else {
@@ -879,6 +995,16 @@ export default function App() {
     addNotification('Bank Soal Diperbarui', `Soal baru level ${q.cognitiveLevel || 'C3'} untuk materi ${q.subject || 'Umum'} disimpan.`, 'success');
   };
 
+  const handleAddQuestionsBulk = (qs: Question[]) => {
+    if (!qs.length) return;
+    setQuestions((prev) => [...qs.slice().reverse(), ...prev]);
+    syncRowsBackground(
+      'questions',
+      qs.map((q) => syncMappers.questionToRow(q, currentUser.schoolId))
+    );
+    addNotification('Bank Soal Diperbarui', `${qs.length} butir soal terverifikasi berhasil disimpan otomatis.`, 'success');
+  };
+
   const handleDeleteQuestion = (id: string) => {
     setQuestions((prev) => prev.filter((q) => q.id !== id));
     deleteRowBackground('questions', id);
@@ -1103,6 +1229,7 @@ export default function App() {
             onMarkNotificationAsRead={handleMarkNotificationRead}
             onClearAllNotifications={handleClearAllNotifications}
             onLogout={() => setIsAuthenticated(false)}
+            autoSaveStatus={autoSaveStatus}
           />
 
           {/* Dynamic Content View Area mapped to 4 Roles & Respective Tasks */}
@@ -1157,11 +1284,13 @@ export default function App() {
                   masterClasses={masterClasses}
                   onAddClass={handleAddClass}
                   settings={settings}
-                  onUpdateSettings={(newSet) => {
+                  onUpdateSettings={(newSet, silent) => {
                     setSettings(newSet);
                     syncRowsBackground('school_settings', [syncMappers.settingsToRow(newSet)]);
-                    handleRecordAudit('UPDATE_SCHOOL_POLICY', 'Kebijakan Anti-Nyontek', 'Memperbarui aturan batas pelanggaran, pengawasan kamera, dan Wi-Fi sekolah.');
-                    addNotification('Kebijakan Diperbarui', 'Seluruh peraturan ujian sekolah telah disimpan secara permanen.', 'success');
+                    if (!silent) {
+                      handleRecordAudit('UPDATE_SCHOOL_POLICY', 'Kebijakan Anti-Nyontek', 'Memperbarui aturan batas pelanggaran, pengawasan kamera, dan Wi-Fi sekolah.');
+                      addNotification('Kebijakan Diperbarui', 'Seluruh peraturan ujian sekolah telah disimpan secara permanen.', 'success');
+                    }
                   }}
                   attempts={attempts}
                   violations={violations}
@@ -1199,6 +1328,7 @@ export default function App() {
                     currentUser={currentUser}
                     questions={questions}
                     onAddQuestion={handleAddQuestion}
+                    onAddQuestionsBulk={handleAddQuestionsBulk}
                     onUpdateQuestion={handleUpdateQuestion}
                     onDeleteQuestion={handleDeleteQuestion}
                     exams={exams.filter((e) => !currentUser.schoolId || !e.schoolId || e.schoolId === currentUser.schoolId)}

@@ -38,6 +38,8 @@ export interface PersistedAppState {
   remedials?: RemedialSession[];
   auditLogs?: AuditLog[];
   settings?: SystemSettings;
+  updatedAt?: string;
+  questionsInitialized?: boolean;
 }
 
 export function loadPersistedAppState(): PersistedAppState | null {
@@ -51,11 +53,50 @@ export function loadPersistedAppState(): PersistedAppState | null {
   }
 }
 
+const trimLargeDataImagesForQuota = (q: Question): Question => {
+  const MAX_LEN = 60_000;
+  const keepIfSmall = (val?: string) => (val && val.length > MAX_LEN ? undefined : val);
+  return {
+    ...q,
+    imageUrl: keepIfSmall(q.imageUrl),
+    croppedAreaImageUrl: keepIfSmall(q.croppedAreaImageUrl),
+    richHtml: keepIfSmall(q.richHtml),
+    optionImages: Array.isArray(q.optionImages)
+      ? q.optionImages.map((img) => (img && img.length > MAX_LEN ? '' : img))
+      : q.optionImages,
+  };
+};
+
 export function savePersistedAppState(state: PersistedAppState): void {
+  const payload: PersistedAppState = {
+    ...state,
+    updatedAt: state.updatedAt || new Date().toISOString(),
+    questionsInitialized: true,
+  };
   try {
-    localStorage.setItem(APP_STATE_STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(APP_STATE_STORAGE_KEY, JSON.stringify(payload));
   } catch {
-    // ignore storage quota errors cleanly
+    // Fallback if large embedded images exceed localStorage 5MB quota:
+    // keep all metadata/users/tenants/settings intact locally; full high-res images persist on server /api/state
+    try {
+      const compactPayload: PersistedAppState = {
+        ...payload,
+        questions: Array.isArray(payload.questions)
+          ? payload.questions.map(trimLargeDataImagesForQuota)
+          : undefined,
+        exams: Array.isArray(payload.exams)
+          ? payload.exams.map((ex) => ({
+              ...ex,
+              questions: Array.isArray(ex.questions)
+                ? ex.questions.map(trimLargeDataImagesForQuota)
+                : [],
+            }))
+          : undefined,
+      };
+      localStorage.setItem(APP_STATE_STORAGE_KEY, JSON.stringify(compactPayload));
+    } catch {
+      // ignore if storage is completely unavailable
+    }
   }
 }
 
